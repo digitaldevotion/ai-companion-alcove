@@ -6,7 +6,6 @@
 # ============================================
 
 import threading
-import time
 from collections import defaultdict
 
 import config
@@ -20,6 +19,18 @@ LIVE_JOURNAL_PERM_PROMPT = config.LIVE_JOURNAL_PERM_PROMPT
 
 SEARCH_REFERENCES_MODE = 2  # 1 = semantic expansion, 2 = vector search (ChromaDB)
 SEARCH_REFERENCES_CHUNK_SIZE = 2000  # chars per chunk for vector search embedding
+
+# Hard cap on the combined byte size of the input-stream context output
+# files (context_temp_*.txt + context_keep_*.txt) per turn, enforced by
+# input_streams.process_input_stream. On violation the files are moved
+# to the errors/ archive and both chunks no-op for that turn.
+INPUT_STREAM_MAX_TOTAL_BYTES = config.INPUT_STREAM_MAX_TOTAL_BYTES
+
+# Raw-byte budget for all input-stream images across all events in one turn
+# (see input_streams.build_context_output). Over-budget images are omitted;
+# their event text is still delivered. Older config.py files may lack this
+# key, so fall back to the default.
+INPUT_STREAM_MAX_IMAGE_BYTES = getattr(config, "INPUT_STREAM_MAX_IMAGE_BYTES", 8 * 1024 * 1024)
 
 IDLE_NOTE_TRIGGER_MIN_MINUTES = 0
 IDLE_NOTE_TRIGGER_ALLOW_HOUR_START = 8
@@ -69,13 +80,6 @@ _reference_videos_by_channel = {}
 # memory and context-window cost.
 LIVEVOICE_ACCUMULATED_IMAGES_MAX = 5
 _accumulated_images_by_channel = defaultdict(list)
-
-# Max number of video image snapshot files (from input/viz/) injected per
-# live-voice trigger. Snapshots are text descriptions of the Discord video
-# feed produced by an external vision process; this module only reads the
-# most recent ones and assembles them into an ephemeral prompt block (never
-# persisted to the messages table).
-LIVEVOICE_VIZ_SNAPSHOTS_MAX = 10
 
 # Per-channel bot cooldown counter (social mode feature).
 # After SOCIAL_MODE_COOLDOWN_MAX consecutive bot-authored responses, further

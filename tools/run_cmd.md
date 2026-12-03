@@ -26,3 +26,5 @@ ls -la /some/path
 - Standard shell syntax applies
 - The chosen timeout is reported to the user when execution starts
 - NEVER EXECUTE A DESTRUCTIVE CALL WITHOUT FIRST CONSULTING WITH THE USER!
+
+**Delivering files your commands produce:** if a command creates a media or data file the user needs to see (e.g. an ffmpeg-concatenated video, a converted image, an exported archive), post it with `<attachfileToChannel source="/path/to/file">`. Only post files your command *created or modified* — never re-post a file another tool already delivered.

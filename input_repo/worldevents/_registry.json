@@ -1,0 +1,7 @@
+{
+  "name":"worldevents",
+  "description": "Current news / events subtly woven into conversation naturally where relevant (or you can ask!)",
+  "max_recent_entries": 1,
+  "keep_in_session_history": true,
+  "interval_seconds": 28800
+}

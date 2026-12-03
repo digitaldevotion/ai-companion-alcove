@@ -21,6 +21,7 @@
 
 import asyncio
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -33,19 +34,6 @@ def _ensure_dir():
 
 
 _ensure_dir()
-
-
-def is_debug_enabled(db, channel_key):
-    """Read the per-channel debug flag. Kept for parity / future use;
-    the active code path threads ctx.debug_enabled through call sites
-    instead of re-reading the DB inside provider.chat_completion."""
-    if db is None or channel_key is None:
-        return False
-    try:
-        from .database import get_channel_setting
-        return get_channel_setting(db, channel_key, "debug_enabled") == "1"
-    except Exception:
-        return False
 
 
 def _fmt_value(v):
@@ -166,6 +154,8 @@ def build_readable_dump(messages):
 def _write_sync(path, text):
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
 
 
 async def write_prompt_file(debug_id, header_block, messages):

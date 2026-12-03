@@ -7,13 +7,12 @@ description: Enables quick read-only access to Alcove's official online document
 
 The following URLs are currently available on the documentation site. You will HAVE to reformat them to read them programatically (See next section):
 
-* Upgrade Manual & New Features - https://docs.google.com/document/d/1Ol7vSUaYFqL8fnyqMvmSutRRc4cs3X2WxcKotI8QRk0/edit?usp=sharing
-* macOS Setup - https://docs.google.com/document/d/1PhXT7GX4fGJQ3hylHXh5l5hBrhBTk6mvyN4KF1KSDBU/edit?usp=drive_link
-* Windows Setup - https://docs.google.com/document/d/1nPWmsMzuBe0J9o3uCBx1k8ngluOUA0vh_UufVRtQApo/edit?usp=sharing
-* Linux Setup - https://docs.google.com/document/d/1Ao65X5zvo6_70vjuN23NOPucwdrGS_f5BMmrmCz2jiA/edit?usp=drive_link
-* Online Services Setup - https://docs.google.com/document/d/1KK1jpk_tfEH7cLYA2-d0k7Jtxlw-iOcybZWEDvfSZuY/edit?usp=sharing
-* Alcove Engine Setup - https://docs.google.com/document/d/1UMiHjm3PHkOviO6LNjTDvzEnn1U8c3qNkODlCA1E2JA/edit?usp=sharing
-* User's Guide - https://docs.google.com/document/d/1ehPRcFKFQjRT3vjbKpAnup2vRE6KUxhsussH7wEhOOs/edit?usp=drive_link
+* Upgrade Manual & New Features - https://docs.google.com/document/d/1kTJf2ZHXrAIUb5miERUqNbcLQsnsmNgf1uQ0BwqGRJ4/edit?usp=sharing
+* Online Services Setup - https://docs.google.com/document/d/1qVri87a9LC4fgQX0LgBno72e-VpU8_7fQbj4qDA6Y4w/edit?usp=sharing
+* Alcove Engine Download, Installation, and Setup - https://docs.google.com/document/d/1CMgRXCX9RjRY6g5i3_22wCXgeMgWOzEU6bWlBERxGto/edit?usp=sharing
+* User's Guide - https://docs.google.com/document/d/1ly8YH_NEt9gpiFjSIeEecZVPCZrGf6JEM5WweLvLvPA/edit?usp=sharing 
+* Advanced Features Guide - https://docs.google.com/document/d/14jzqcJQ6x-cpUuvd6csJCudPLxU6BrrU56gGXurpywQ/edit?usp=sharing
+* Config.py Parameter Reference - https://cubeebuc.s3.dualstack.us-east-1.amazonaws.com/alcove/reference/alcove_config_reference_3_5.html
 
 
 ## Reading Google Docs Linked from the Documentation Site

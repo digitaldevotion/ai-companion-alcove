@@ -5,10 +5,8 @@
 # This software is distributed as FREEWARE. Please refer to the readme.txt file for more information.
 # ============================================
 
-import asyncio
 import base64
 import io
-import os
 import re
 from datetime import datetime
 from pathlib import Path
@@ -120,6 +118,9 @@ async def deliver_video(channel, result, prompt_slug, send_func=None):
     to litterbox.catbox.moe (or Discord directly if ≤25 MB) per config.VIDEO_HOST.
 
     result = {"type":"base64","data":...} | {"type":"url","url":...} | {"type":"error","text":...}
+
+    Returns the local Path the video was saved to, or None if no local copy
+    exists (generation/retrieval failure or local save failure).
     """
     if send_func is None:
         send_func = channel.send
@@ -127,10 +128,10 @@ async def deliver_video(channel, result, prompt_slug, send_func=None):
     # Error — pass through
     if result is None:
         await send_func("*No response from video model. Check console for details.*")
-        return
+        return None
     if result.get("type") == "error":
         await send_func(result.get("text", "*Video generation failed.*"))
-        return
+        return None
 
     # Resolve video bytes
     try:
@@ -146,14 +147,33 @@ async def deliver_video(channel, result, prompt_slug, send_func=None):
             video_bytes = await _fetch_url_bytes(url, headers=dl_headers)
         else:
             await send_func(f"*Unexpected video result type: {result.get('type')}*")
-            return
+            return None
     except Exception as e:
-        await send_func(f"*Failed to retrieve video data: {e}*")
-        return
+        if result.get("type") == "url":
+            # One retry for transient network/5xx failures, then surface the
+            # direct URL (mirrors image_delivery's fallback) so a paid-for
+            # video is never silently lost just because the download hiccupped.
+            print(f"⚠️ video download failed, retrying once: {e}")
+            _retry_url = result.get("url")
+            _retry_headers = (
+                {"Authorization": f"Bearer {config.OPENROUTER_KEY}"}
+                if isinstance(_retry_url, str) and "openrouter.ai" in _retry_url
+                else None
+            )
+            try:
+                video_bytes = await _fetch_url_bytes(_retry_url, headers=_retry_headers)
+            except Exception as e2:
+                await send_func(f"*Failed to retrieve video data: {e2}*")
+                # URL as its own message so Discord can embed a player.
+                await send_func(f"*⚠️ Direct link (may expire): {_retry_url}*")
+                return None
+        else:
+            await send_func(f"*Failed to retrieve video data: {e}*")
+            return None
 
     if not video_bytes:
         await send_func("*Video model returned empty data.*")
-        return
+        return None
 
     # Always save locally
     slug = _slugify(prompt_slug)
@@ -164,7 +184,6 @@ async def deliver_video(channel, result, prompt_slug, send_func=None):
         print(f"⚠️ Failed to save video locally: {e}")
         local_path = None
 
-    size_mb = len(video_bytes) / (1024 * 1024)
     fallback_reason = None  # set when direct Discord upload fails or is skipped
 
     # Always try Discord direct upload first (up to a hard ceiling to avoid
@@ -176,7 +195,7 @@ async def deliver_video(channel, result, prompt_slug, send_func=None):
             await send_func(file=file)
             if local_path:
                 await send_func(f"*💾 Saved to output directory: `{local_path.name}` in `{local_path.parent}` (retained for {getattr(config, 'VIDEO_RETENTION_DAYS', 7)} days)*")
-            return
+            return local_path
         except Exception as e:
             print(f"⚠️ Discord direct upload failed ({_fmt_size(len(video_bytes))}): {e}")
             print(f"⚠️ Falling back to litterbox upload after Discord rejection")
@@ -219,3 +238,4 @@ async def deliver_video(channel, result, prompt_slug, send_func=None):
         lines.append(f"💾 Saved to output directory: `{local_path.name}` in `{local_path.parent}` (retained for {getattr(config, 'VIDEO_RETENTION_DAYS', 7)} days)")
 
     await send_func("\n".join(lines))
+    return local_path

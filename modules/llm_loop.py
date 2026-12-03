@@ -5,27 +5,21 @@
 # This software is distributed as FREEWARE. Please refer to the readme.txt file for more information.
 # ============================================
 
-import asyncio
-import base64
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
 
 import config
 from . import state
+from .tool_rounds import ToolRounds
 from . import idle
-from .context import ChannelContext
 from .directives import process_response
 from .llm_prompt_builder import (
-    _is_error_response,
     _is_context_overflow_error,
     _context_overflow_user_message,
     attempt_context_recovery,
     get_ai_response, get_image_response, get_video_response,
-    retrim_history_for_tool_round,
 )
-from .attachments import url_to_data_uri
 from .database import get_channel_setting
-from .utils import send_spoilered_code_blocks, safe_send, safe_send_chunked, estimate_tokens, msg_tokens, tokens_to_bytes
+from .utils import send_spoilered_code_blocks, safe_send, safe_send_chunked, estimate_tokens, msg_tokens
 
 
 @dataclass
@@ -36,6 +30,8 @@ class LLMLoopResult:
     pending_saves: list = field(default_factory=list)
     is_voice_message: bool = False
     had_journal_write: bool = False
+    tts_text: str | None = None
+    tts_voice_id: str | None = None
 
 
 async def run_llm_loop(full_messages, ctx, message, is_voice_message,
@@ -100,9 +96,6 @@ async def run_llm_loop(full_messages, ctx, message, is_voice_message,
 
     state.LAST_INTERACTION_CHANNEL = ctx.channel_name
 
-    if message.author.bot:
-        pass
-
     if thinking_msg is not None:
         try:
             await thinking_msg.delete()
@@ -136,18 +129,31 @@ async def run_llm_loop(full_messages, ctx, message, is_voice_message,
                                           reference_images=refs_img, reference_videos=refs_vid,
                                           seconds=seconds, provider_lock=ctx.current_video_provider_lock)
 
-    prompt_tokens = sum(msg_tokens(m, channel_key=ctx.channel_name) for m in full_messages)
-    token_budget = ctx.current_context_limit - prompt_tokens
+    rounds = ToolRounds(full_messages, ctx, response_model, history_end_idx)
+    token_budget = rounds.budget()
     ch_reacts = consecutive_reacts_by_channel[ctx.channel_name]
 
-    display_text, runcmd_results, readweb_results, readimage_results, websearch_results, readskill_results, had_react, react_was_posted, had_journal_write = await process_response(
+    # Videos delivered this turn (path -> mtime); used to suppress duplicate
+    # re-attachments of a video createvideo already posted to the channel.
+    delivered_videos = {}
+
+    # TTS transcript parts, in display order. Initialized BEFORE the first
+    # process_response call: with inline text flushing, conversational text
+    # is posted to the channel during process_response (ahead of each
+    # directive) and returned as inline_display_text, appended here per call
+    # so voice output still covers it.
+    voice_text_parts = []
+
+    display_text, tool_results, had_react, react_was_posted, had_journal_write, inline_display_text = await process_response(
         response_text, message.channel,
         image_handler=channel_image_handler, video_handler=channel_video_handler, token_budget=token_budget,
         db=ctx.db, user_message=message, consecutive_reacts=ch_reacts,
         active_companion=ctx.active_companion, send_func=safe_send,
         channel_name=ctx.channel_name,
-        anchor_review_ctx=ctx,
+        anchor_review_ctx=ctx, delivered_videos=delivered_videos,
     )
+    if inline_display_text:
+        voice_text_parts.append(inline_display_text)
     result.had_journal_write = had_journal_write
 
     if not had_react:
@@ -157,167 +163,53 @@ async def run_llm_loop(full_messages, ctx, message, is_voice_message,
     else:
         consecutive_reacts_by_channel[ctx.channel_name] = max(0, ch_reacts - 1)
 
-    tool_round = 0
-    voice_text_parts = []
-    while (runcmd_results or readweb_results or readimage_results or websearch_results or readskill_results) and tool_round < config.MAX_TOOL_ROUNDS:
-        tool_round += 1
+    if tool_results and config.MAX_TOOL_ROUNDS > 0 and display_text:
+        await safe_send_chunked(message.channel, display_text)
+        voice_text_parts.append(display_text)
+        display_text = ""
 
-        # Recompute token budget each round — the prompt grows as tool
-        # output is appended, so the budget must shrink accordingly.
-        prompt_tokens = sum(msg_tokens(m, channel_key=ctx.channel_name) for m in full_messages)
-        token_budget = ctx.current_context_limit - prompt_tokens
+    def record(reply, tool_text):
+        result.pending_saves.extend((("assistant", reply, None), ("user", tool_text, "system")))
 
-        if tool_round == 1 and display_text:
-            await safe_send_chunked(message.channel, display_text)
-            voice_text_parts.append(display_text)
-            display_text = ""
+    async def notify_overflow():
+        await safe_send_chunked(message.channel, _context_overflow_user_message())
 
-        result_lines = []
-        runcmd_cap = tokens_to_bytes(token_budget, channel_key=ctx.channel_name) if config.MAXIMIZE_AVAILABLE_CONTEXT else 16384
-        readweb_cap = tokens_to_bytes(token_budget, channel_key=ctx.channel_name) if config.MAXIMIZE_AVAILABLE_CONTEXT else 4000
-        websearch_cap = tokens_to_bytes(token_budget, channel_key=ctx.channel_name) if config.MAXIMIZE_AVAILABLE_CONTEXT else 4000
-        for r in runcmd_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            output = r["output"] if len(r["output"]) <= runcmd_cap else r["output"][:runcmd_cap] + "... (truncated)"
-            result_lines.append(f"$ {r['command']}\n[{status}]\n{output}")
-        for r in readweb_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            output = r["output"] if len(r["output"]) <= readweb_cap else r["output"][:readweb_cap] + "... (truncated)"
-            result_lines.append(f"🌐 {r['url']}\n[{status}]\n{output}")
-        for r in websearch_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            output = r["output"] if len(r["output"]) <= websearch_cap else r["output"][:websearch_cap] + "... (truncated)"
-            result_lines.append(f"🔍 {r['query']}\n[{status}]\n{output}")
-        attached_image_urls = []
-        for r in readimage_results:
-            if r["success"]:
-                result_lines.append(f"🖼️ {r['source']}\n[SUCCESS]\n(image attached below)")
-                attached_image_urls.append(r["image_url"])
-            else:
-                result_lines.append(f"🖼️ {r['source']}\n[FAILED]\n{r['error']}")
-        for r in readskill_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            result_lines.append(f"📖 {r['path']}\n[{status}]\n{r['output']}")
-        results_summary = "\n\n".join(result_lines)
-        tool_user_text = f"Tool responses:\n\n{results_summary}"
-
-        full_messages.append({"role": "assistant", "content": response_text})
-        if attached_image_urls:
-            async def _to_data_uri(u):
-                # execute_readimage already returns data: URIs for local files;
-                # only HTTP(S) URLs need to be fetched and re-encoded.
-                return u if u.startswith("data:") else await url_to_data_uri(u)
-            # One expired/dead image URL must not abort an otherwise
-            # successful multi-round turn — fetch all, keep the good ones.
-            _fetch_results = await asyncio.gather(
-                *[_to_data_uri(u) for u in attached_image_urls],
-                return_exceptions=True,
-            )
-            image_data_uris = []
-            for _url, _res in zip(attached_image_urls, _fetch_results):
-                if isinstance(_res, BaseException):
-                    print(f"⚠️ [llm_loop] image fetch failed for {_url[:100]}: "
-                          f"{type(_res).__name__}: {_res}")
-                elif _res:
-                    image_data_uris.append(_res)
-            tool_content_blocks = [{"type": "text", "text": tool_user_text}]
-            for data_uri in image_data_uris:
-                tool_content_blocks.append({
-                    "type": "image_url",
-                    "image_url": {"url": data_uri},
-                })
-            full_messages.append({"role": "user", "content": tool_content_blocks})
-        else:
-            full_messages.append({"role": "user", "content": tool_user_text})
-
-        result.pending_saves.append(("assistant", response_text, None))
-        result.pending_saves.append(("user", tool_user_text, "system"))
-
-        history_end_idx = retrim_history_for_tool_round(
-            full_messages, history_end_idx,
-            ctx.current_context_limit, ctx.channel_name,
-            ctx.current_text_model,
-        )
-
-        print(f"🔁 Round {tool_round}/{config.MAX_TOOL_ROUNDS}: sending tool output back to model for follow-up response...")
-        followup_text, _ = await get_ai_response(
-            full_messages, model=response_model,
-            reasoning_effort=ctx.current_reasoning_effort,
+    async def follow_up(budget, summary):
+        reply, _ = await get_ai_response(
+            full_messages, model=response_model, reasoning_effort=ctx.current_reasoning_effort,
             temperature=ctx.current_temperature, top_k=ctx.current_top_k,
-            channel_key=ctx.channel_name,
-            provider_lock=response_provider_lock,
+            channel_key=ctx.channel_name, provider_lock=response_provider_lock,
             debug_enabled=ctx.debug_enabled,
         )
-
-        followup_display, runcmd_results, readweb_results, readimage_results, websearch_results, readskill_results, _, _, _ = await process_response(
-            followup_text, message.channel,
-            image_handler=channel_image_handler, video_handler=channel_video_handler, token_budget=token_budget,
-            db=ctx.db, user_message=message,
+        display, results, _, _, journal_write, inline = await process_response(
+            reply, message.channel, image_handler=channel_image_handler,
+            video_handler=channel_video_handler, token_budget=budget,
+            db=ctx.db, user_message=message, suppress_reacts=True,
             consecutive_reacts=consecutive_reacts_by_channel[ctx.channel_name],
-            suppress_reacts=True, active_companion=ctx.active_companion,
-            send_func=safe_send,
-            channel_name=ctx.channel_name,
+            active_companion=ctx.active_companion, send_func=safe_send,
+            channel_name=ctx.channel_name, delivered_videos=delivered_videos,
+            anchor_review_ctx=ctx, execute_tools=not summary,
         )
-        if followup_display:
-            await safe_send_chunked(message.channel, followup_display)
-            voice_text_parts.append(followup_display)
-        response_text = followup_text
+        result.had_journal_write |= journal_write
+        if inline:
+            voice_text_parts.append(inline)
+        if display:
+            await safe_send_chunked(message.channel, display)
+            voice_text_parts.append(display)
+        return reply, results
 
-    hit_tool_limit = (
-        tool_round >= config.MAX_TOOL_ROUNDS
-        and (runcmd_results or readweb_results or readimage_results or websearch_results or readskill_results)
-    )
-    if hit_tool_limit:
-        full_messages.append({"role": "assistant", "content": response_text})
-        result.pending_saves.append(("assistant", response_text, None))
+    response_text = await rounds.run(response_text, tool_results, record=record,
+                                     follow_up=follow_up, notify_overflow=notify_overflow)
 
-        limit_notice = (
-            f"Alcove Notice: Tool-call limit reached: you've used your "
-            f"{config.MAX_TOOL_ROUNDS} tool rounds for this request, and any tool directives in your last reply were not executed."
-            f"Please explain to your user that you've hit the tool round limit for this request, "
-            f"give them a concise update on what progress you've made so far and what you believe is left to do if they wish to continue (all they have to do is ask)."
-        )
-        full_messages.append({"role": "user", "content": limit_notice})
-        result.pending_saves.append(("user", limit_notice, "system"))
-
-        history_end_idx = retrim_history_for_tool_round(
-            full_messages, history_end_idx,
-            ctx.current_context_limit, ctx.channel_name,
-            ctx.current_text_model,
-        )
-
-        # Recompute token budget for the summary call — the prompt has
-        # grown since the last round's computation.
-        prompt_tokens = sum(msg_tokens(m, channel_key=ctx.channel_name) for m in full_messages)
-        token_budget = ctx.current_context_limit - prompt_tokens
-
-        summary_text, _ = await get_ai_response(
-            full_messages, model=response_model,
-            reasoning_effort=ctx.current_reasoning_effort,
-            temperature=ctx.current_temperature, top_k=ctx.current_top_k,
-            channel_key=ctx.channel_name,
-            provider_lock=response_provider_lock,
-            debug_enabled=ctx.debug_enabled,
-        )
-        summary_display, _, _, _, _, _, _, _, _ = await process_response(
-            summary_text, message.channel,
-            image_handler=channel_image_handler, video_handler=channel_video_handler, token_budget=token_budget,
-            db=ctx.db, user_message=message,
-            consecutive_reacts=consecutive_reacts_by_channel[ctx.channel_name],
-            suppress_reacts=True, active_companion=ctx.active_companion,
-            send_func=safe_send,
-            channel_name=ctx.channel_name,
-        )
-        if summary_display:
-            await safe_send_chunked(message.channel, summary_display)
-            voice_text_parts.append(summary_display)
-        response_text = summary_text
-
-    if tool_round > 0:
+    if rounds.count > 0:
         full_response_text = "\n\n".join(voice_text_parts)
         display_text = ""
     else:
-        full_response_text = display_text
+        # No tool rounds: full_response_text is the displayed text. A reply
+        # containing only "quiet" directives (journal/react/etc. — no
+        # tool_results) had its text flushed inline during process_response,
+        # so display_text is empty and voice_text_parts holds it.
+        full_response_text = display_text or "\n\n".join(voice_text_parts)
 
     result.display_text = display_text
     result.response_text = response_text

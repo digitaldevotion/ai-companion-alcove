@@ -1,0 +1,7 @@
+{
+  "name":"randomlife",
+  "description": "Small events throughout your companion's day",
+  "max_recent_entries": 1,
+  "keep_in_session_history": false,
+  "interval_seconds": 1800
+}

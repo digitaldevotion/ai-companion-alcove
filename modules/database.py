@@ -8,8 +8,10 @@ import os
 import shutil
 import sqlite3
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from pathlib import Path
+
+from .utils import estimate_tokens, local_now
 
 
 # Registry to track which channel is mapped to which companion
@@ -57,13 +59,33 @@ def get_registry_db():
     return _registry_db
 
 
+def companion_datafiles_dir(name):
+    """Resolve a companion's companion_datafiles directory (or None)."""
+    base = Path(__file__).parent.parent / "companion_datafiles"
+    d = base / name
+    return d if d.is_dir() and d.name.lower() != "secondaries" else None
+
+
+def companion_exists(name):
+    """True if the companion exists in companion_datafiles (ignoring secondaries)."""
+    if not name:
+        return False
+    name = name.strip().lower()
+    if name == "default":
+        return True
+    return companion_datafiles_dir(name) is not None
+
+
 def get_channel_companion(channel_name):
     try:
         conn = get_registry_db()
         cursor = conn.cursor()
         cursor.execute("SELECT companion FROM channel_registry WHERE channel = ?", (channel_name,))
         row = cursor.fetchone()
-        return row[0] if row else "default"
+        companion = row[0] if row else "default"
+        # Stale registry entry (companion no longer in companion_datafiles):
+        # fall back to default rather than activating a dead name.
+        return companion if companion_exists(companion) else "default"
     except Exception as e:
         print(f"⚠️ Error reading companion registry: {e}")
         return "default"
@@ -94,16 +116,27 @@ _COMPANION_TABLES = ("messages", "anchored_memories", "channel_settings",
                      "global_vars", "crontab")
 
 
+_SQLITE_SIDECARS = ("-wal", "-shm")
+
+
 def _is_stub_db(path):
-    # Return True only if *path* is a genuinely empty/stub database — 0 bytes,
-    # unreadable, or every known table absent/zero-row. Used to detect a prior
-    # failed migration that left an empty DB at the canonical path alongside a
-    # legacy file. Any real data in ANY table means "not a stub".
+    # Return True only if *path* is PROVABLY a disposable stub: a 0-byte file,
+    # or a readable SQLite database in which every known table is absent or
+    # has zero rows. Used to detect a prior failed migration that left an empty
+    # DB at the canonical path alongside a legacy file.
+    #
+    # Anything we cannot positively verify is treated as NOT a stub — a locked
+    # database (another connection/process holds it), an unreadable file, a
+    # corrupt or non-SQLite file, a permissions problem. The caller deletes
+    # (quarantines) a stub, so a wrong "True" destroys real history, whereas a
+    # wrong "False" merely skips an automatic migration and prints a warning
+    # asking the user to resolve it by hand. Any real data in ANY table also
+    # means "not a stub".
     try:
         if path.stat().st_size == 0:
             return True
     except OSError:
-        return True
+        return False
     conn = None
     try:
         conn = sqlite3.connect(str(path), check_same_thread=False, timeout=5.0)
@@ -117,12 +150,30 @@ def _is_stub_db(path):
             if cursor.fetchone()[0] > 0:
                 return False
         return True
-    except sqlite3.DatabaseError:
-        # Unreadable/corrupt/non-SQLite file (or genuinely no tables at all)
-        return True
+    except sqlite3.Error:
+        # Locked ("database is locked"), unable to open, corrupt, not a
+        # database... we cannot prove it is empty, so do not call it a stub.
+        return False
     finally:
         if conn is not None:
             conn.close()
+
+
+def _quarantine_db_files(db_path):
+    # Move a database file AND its -wal/-shm sidecars aside (never delete),
+    # renaming each to "<name>.stub-<timestamp>". Unlinking only the main file
+    # would leave an orphaned WAL next to the path, which SQLite would later try
+    # to replay into a brand-new database at that location.
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    for suffix in ("",) + _SQLITE_SIDECARS:
+        src = Path(str(db_path) + suffix)
+        if src.exists():
+            try:
+                os.rename(src, Path(str(src) + f".stub-{stamp}"))
+            except OSError as e:
+                print(f"⚠️ Could not move stub database file {src}: {e}")
+                return False
+    return True
 
 
 def _migrate_legacy_db(old_db_path, db_path):
@@ -130,31 +181,85 @@ def _migrate_legacy_db(old_db_path, db_path):
     # Tries os.rename first, falls back to copy+unlink for cross-filesystem
     # moves. Returns True on success, False on failure (legacy file is left
     # in place so the caller can fall back to opening it directly).
+    #
+    # SQLite WAL mode keeps recent commits in "<db>-wal" until a checkpoint.
+    # Moving only the main file would leave those commits behind (lost, and the
+    # orphaned WAL could later be replayed into an unrelated database). So we
+    # (1) force a checkpoint to fold the WAL into the main file, then (2) move
+    # the main file together with any sidecar that still exists.
     print("🚚 Moving legacy SQLite history database into default compartment folder...")
     db_path.parent.mkdir(parents=True, exist_ok=True)
+
     try:
-        os.rename(old_db_path, db_path)
+        _c = sqlite3.connect(str(old_db_path), timeout=5.0)
+        try:
+            _c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            _c.close()
+    except sqlite3.Error as e:
+        print(f"⚠️ Could not checkpoint legacy database before migrating ({e}); "
+              f"moving its WAL/SHM files along with it")
+
+    pairs = [(Path(old_db_path), Path(db_path))]
+    for suffix in _SQLITE_SIDECARS:
+        sc = Path(str(old_db_path) + suffix)
+        if sc.exists():
+            pairs.append((sc, Path(str(db_path) + suffix)))
+
+    moved = []
+    try:
+        for src, dst in pairs:
+            os.rename(src, dst)
+            moved.append((src, dst))
         print("✅ Database migration completed successfully.")
         return True
     except OSError:
-        pass
+        for src, dst in reversed(moved):          # undo a partial rename
+            try:
+                os.rename(dst, src)
+            except OSError:
+                pass
+
+    copied = []
     try:
-        shutil.copy2(old_db_path, db_path)
-        os.unlink(old_db_path)
+        for src, dst in pairs:
+            shutil.copy2(src, dst)
+            copied.append(dst)
+        for src, _dst in pairs:
+            os.unlink(src)
         print("✅ Database migration completed (via copy).")
         return True
     except Exception as e:
+        for dst in copied:                        # remove partial copies; originals intact
+            try:
+                os.unlink(dst)
+            except OSError:
+                pass
         print(f"❌ Database file migration failed: {e}")
         print(f"   Legacy file remains at: {old_db_path}")
         return False
 
 
 def init_database(companion_name="default"):
+    if companion_name:
+        companion_name = companion_name.strip().lower()
+    else:
+        companion_name = "default"
     databases_dir = Path("databases")
     databases_dir.mkdir(exist_ok=True)
 
     companion_dir = databases_dir / companion_name
     companion_dir.mkdir(parents=True, exist_ok=True)
+
+    # Also make sure the companion's lowercase directory exists under input/ —
+    # but only for companions that actually exist in companion_datafiles
+    # (ignoring the secondaries folder). This runs lazily via get_db() for every
+    # companion the first time it is activated — covering startup (default),
+    # !switchCompanion, and internal switchover when a channel is messaged that
+    # maps to a different companion.
+    Path("input").mkdir(exist_ok=True)
+    if companion_exists(companion_name):
+        (Path("input") / companion_name).mkdir(parents=True, exist_ok=True)
 
     db_path = companion_dir / "companion_data.db"
 
@@ -170,11 +275,13 @@ def init_database(companion_name="default"):
         if old_db_path.exists():
             if not db_path.exists() or _is_stub_db(db_path):
                 if db_path.exists():
-                    try:
-                        db_path.unlink()
-                    except Exception:
-                        pass
-                if not _migrate_legacy_db(old_db_path, db_path):
+                    # Quarantine (rename) rather than delete, sidecars included.
+                    if not _quarantine_db_files(db_path):
+                        print(f"⚠️ Could not set aside stub database at {db_path}; "
+                              f"legacy file at {old_db_path} was NOT migrated.")
+                        open_path = db_path
+                        old_db_path = None
+                if old_db_path is not None and not _migrate_legacy_db(old_db_path, db_path):
                     open_path = old_db_path
             else:
                 print(f"⚠️ Legacy database found at {old_db_path}")
@@ -201,6 +308,8 @@ def init_database(companion_name="default"):
             content TEXT NOT NULL
         )
     """)
+    # id is the rowid, so this index also orders each channel's messages by id.
+    cursor.execute("CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel)")
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS anchored_memories (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -253,7 +362,6 @@ def get_db(companion_name="default"):
     Returns the sqlite connection context for a specific companion.
     Normalizes connections dynamically on-the-fly.
     """
-    global _db_connections
     if not companion_name:
         companion_name = "default"
 
@@ -321,53 +429,36 @@ def save_message(db, channel, role, content, name=None):
     return cursor.lastrowid
 
 
-def get_recent_messages(db, channel, before_id=None):
-    # When `before_id` is provided, only rows with id < before_id are
-    # returned. This lets a caller that has just saved the current turn
-    # load the history that existed prior to that save, avoiding a
-    # duplicate when it then appends the current turn itself. Messages
-    # saved concurrently by other handlers (with higher ids) are also
-    # excluded, so each turn sees the conversation strictly as-of when
-    # it arrived — no seeing-the-future, no gaps, no misordering.
-    #
-    # DESIGN NOTE — intentional no LIMIT / full-channel SELECT:
-    # The query deliberately returns every row for the channel and lets
-    # trimming happen at prompt-assembly time (see build_trimmed_history_
-    # for_payload in llm_prompt_builder.py), NOT at the SQL layer. This is an
-    # intentional memory-vs-disk tradeoff: SQLite serves the full channel
-    # result set very quickly, and holding only the trimmed slice in RAM
-    # (rather than caching full message lists in-process) keeps Alcove's
-    # footprint small enough to run on low-memory hosts (Raspberry Pi,
-    # small EC2 instances, etc.). Re-tokenization of the loaded rows is
-    # absorbed by provider prompt caching, so the per-turn cost remains
-    # low. Do NOT "fix" this by adding a LIMIT — the trim floor/ceiling
-    # logic in llm_prompt_builder.py depends on seeing the full channel history.
-    cursor = db.cursor()
-    if before_id is None:
-        cursor.execute(
-            "SELECT role, name, content FROM messages "
-            "WHERE channel = ? ORDER BY id",
-            (channel,)
-        )
-    else:
-        cursor.execute(
-            "SELECT role, name, content FROM messages "
-            "WHERE channel = ? AND id < ? ORDER BY id",
-            (channel, before_id)
-        )
-    rows = cursor.fetchall()
+def get_recent_messages(db, channel, before_id=None, *, token_budget=None, channel_key=None):
+    """Return chronological history strictly before before_id (or through the latest row).
+
+    With a budget, read newest first and keep the contiguous suffix that fits.
+    Without a budget, return the full history without estimating its size.
+    """
+    query = "SELECT role, name, content FROM messages WHERE channel = ?"
+    params = [channel]
+    if before_id is not None:
+        query += " AND id < ?"
+        params.append(before_id)
+    query += " ORDER BY id DESC" if token_budget is not None else " ORDER BY id"
+    cursor = db.execute(query, params)
     messages = []
-    for role, name, content in rows:
-        if role == "user":
-            messages.append({
-                "role": "user",
-                "content": f"{name}: {content}"
-            })
-        else:
-            messages.append({
-                "role": "assistant",
-                "content": f"{content}"
-            })
+    try:
+        for role, name, content in cursor:
+            if role == "user":
+                message = {"role": "user", "content": f"{name}: {content}"}
+            else:
+                message = {"role": "assistant", "content": f"{content}"}
+            if token_budget is not None:
+                cost = estimate_tokens(message["content"], channel_key=channel_key)
+                if cost > token_budget:
+                    break
+                token_budget -= cost
+            messages.append(message)
+    finally:
+        cursor.close()
+    if token_budget is not None:
+        messages.reverse()
     return messages
 
 
@@ -404,17 +495,6 @@ def clear_registry_channel_setting(channel, param):
     return conn.total_changes > 0
 
 
-def list_registry_channel_settings_by_prefix(channel, prefix):
-    conn = get_registry_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        "SELECT param, value FROM registry_channel_settings "
-        "WHERE channel = ? AND param LIKE ? ORDER BY param",
-        (channel, f"{prefix}%"),
-    )
-    return cursor.fetchall()
-
-
 def get_registry_global_var(param):
     conn = get_registry_db()
     cursor = conn.cursor()
@@ -439,19 +519,6 @@ def delete_registry_global_var(param):
     conn.execute("DELETE FROM registry_global_vars WHERE param = ?", (param,))
     conn.commit()
     return conn.total_changes > 0
-
-
-def list_registry_global_vars(param_prefix=None):
-    conn = get_registry_db()
-    cursor = conn.cursor()
-    if param_prefix:
-        cursor.execute(
-            "SELECT param, value FROM registry_global_vars WHERE param LIKE ? ORDER BY param",
-            (f"{param_prefix}%",)
-        )
-    else:
-        cursor.execute("SELECT param, value FROM registry_global_vars ORDER BY param")
-    return cursor.fetchall()
 
 
 # --- social_mode (cross-companion; stored in registry.db) ---
@@ -871,17 +938,13 @@ def reset_all_channel_settings(db, param=None):
 
 def _bot_local_now_iso():
     # Bot-local naive ISO timestamp using the same convention as
-    # cron._local_now_naive: local = UTC + config.TIMEZONE_OFFSET. Seeding
-    # last_fired/created_at with the host wall clock instead made recurring
-    # jobs skip slots (or fire immediately) whenever host TZ != configured
-    # offset — including every DST season on fixed-offset hosts.
-    try:
-        import config as _config
-        _offset_hours = getattr(_config, "TIMEZONE_OFFSET", 0)
-    except Exception:
-        _offset_hours = 0
-    now_local = datetime.now(tz=timezone.utc) + timedelta(hours=_offset_hours)
-    return now_local.replace(tzinfo=None).isoformat()
+    # cron._local_now_naive: local wall time from utils.local_now()
+    # (server timezone when TIMEZONE_OFFSET is "local", else UTC + fixed
+    # offset). Seeding last_fired/created_at with a DIFFERENT clock than
+    # the cron loop's (e.g. raw host wall clock on a fixed-offset config)
+    # made recurring jobs skip slots (or fire immediately) — including
+    # every DST season on fixed-offset hosts.
+    return local_now().replace(tzinfo=None).isoformat()
 
 
 def add_crontab_entry(db, event_type, when, prompt, channel, status="active"):

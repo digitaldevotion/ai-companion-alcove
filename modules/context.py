@@ -7,7 +7,7 @@
 
 import random
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import config
@@ -55,13 +55,16 @@ async def _resolve_settings(db, channel_name, memory_enabled, search_references_
     effective_anchors = channel_anchors_setting == "1"
 
     current_text_model = get_channel_setting(db, channel_name, "text_model", config.CURRENT_TEXT_MODEL)
-    current_voice_model = get_channel_setting(db, channel_name, "voice_text_model", config.CURRENT_VOICE_TEXT_MODEL)
+    current_voice_model = get_channel_setting(db, channel_name, "voice_text_model", config.VOICE_CURRENT_TEXT_MODEL)
     if not current_voice_model:
         current_voice_model = current_text_model
     current_image_model = get_channel_setting(db, channel_name, "image_model", config.CURRENT_IMAGE_MODEL)
     current_video_model = get_channel_setting(db, channel_name, "video_model", config.CURRENT_VIDEO_MODEL)
     current_voice_id = get_channel_setting(
-        db, channel_name, "elevenlabs_voice_id", config.ELEVENLABS_VOICE_ID
+        db, channel_name, "elevenlabs_voice_id", config.VOICE_ID
+    )
+    current_tts_model = get_channel_setting(
+        db, channel_name, "voice_tts_model", config.VOICE_TTS_MODEL
     )
     current_text_provider_lock = get_channel_setting(db, channel_name, "text_provider_lock")
     current_voice_text_provider_lock = get_channel_setting(db, channel_name, "voice_text_provider_lock")
@@ -90,6 +93,7 @@ async def _resolve_settings(db, channel_name, memory_enabled, search_references_
         "current_image_model": current_image_model,
         "current_video_model": current_video_model,
         "current_voice_id": current_voice_id,
+        "current_tts_model": current_tts_model,
         "current_text_provider_lock": current_text_provider_lock,
         "current_voice_text_provider_lock": current_voice_text_provider_lock,
         "current_image_provider_lock": current_image_provider_lock,
@@ -179,9 +183,6 @@ async def _resolve_context_limit(db, channel_name, text_model, auto_context=True
     # context window, the downstream API will return a 400 and the error-
     # surfacing layer (idle/llm_loop/provider) will log + notify Discord.
     if not auto_context:
-        if _raw_context_limit is not None and _raw_context_model == text_model:
-            # (Already handled and returned above when the row was usable.)
-            pass
         print(f"⚠️ [{channel_name}] auto_context=False with no usable persisted limit — "
               f"using MAX_CONTEXT_TOKENS ({_max:,}); will error if MAX exceeds "
               f"model {text_model} true context window")
@@ -219,6 +220,7 @@ class ChannelContext:
     current_image_model: str
     current_video_model: str
     current_voice_id: str
+    current_tts_model: str
     current_context_limit: int
     current_reasoning_effort: str
     current_temperature: float
@@ -335,16 +337,6 @@ async def check_gating(message, ctx, client, auth_user,
         _addressed_to_bot = is_mentioned or is_reply_to_bot
     else:
         _addressed_to_bot = False
-
-    _other_bot_mentioned = any(
-        m.bot and m.id != client.user.id for m in message.mentions
-    )
-    _we_are_mentioned = client.user in message.mentions
-
-    channel_bot_to_bot_setting = get_channel_setting(
-        ctx.db, ctx.channel_name, "bot_to_bot_chat_enabled", "0"
-    )
-    channel_bot_to_bot_enabled = channel_bot_to_bot_setting == "1"
 
     if _auth_user and cmd.startswith("!") and message.author.name.lower() != _auth_user:
         # !amIAuthorized is intentionally open to everyone — it only reports

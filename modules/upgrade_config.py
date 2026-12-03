@@ -42,6 +42,19 @@ OVERRIDES_PATH = HERE / "utils" / "upgrade_overrides.dat"
 if not OVERRIDES_PATH.exists():
     OVERRIDES_PATH = Path(__file__).parent / "upgrade_overrides.dat"
 
+# Old variable name -> new name for settings that were renamed. When the
+# template introduces a NEW name and the user's config still has the OLD
+# one, the user's old value is carried over to the new name (reported as
+# "renamed" instead of added/removed, so personalized values survive the
+# rename instead of being dropped with a warning).
+RENAMES = {
+    "ELEVENLABS_VOICE_MODEL": "VOICE_TTS_MODEL",
+    "ELEVENLABS_VOICE_ID": "VOICE_ID",
+    "CURRENT_VOICE_TEXT_MODEL": "VOICE_CURRENT_TEXT_MODEL",
+}
+# Reverse map: new name -> old name (built once, used in merge_config).
+_RENAMED_FROM = {new: old for old, new in RENAMES.items()}
+
 
 def parse_overrides(path=None):
     # Read the override file and return a set of variable names. Lines
@@ -111,13 +124,20 @@ def splice(source, replacements):
 
 def merge_config(template_src, user_src, overrides=None):
     # Merge user values into the template. Returns (new_source, report)
-    # where report is a dict with keys: total, preserved, unchanged, added,
-    # overridden, removed. Raises SyntaxError if either input — or the merged
-    # result — fails to parse.
+    # where report is a dict with keys: total, preserved, renamed,
+    # unchanged, added, overridden, removed. Raises SyntaxError if either
+    # input — or the merged result — fails to parse.
     #
     # If `overrides` is a set of variable names, those variables always use
     # the template value — the user's existing value is discarded. Overridden
     # variables are reported separately so the upgrade summary can call them out.
+    #
+    # Renamed variables (see RENAMES above): when the template has a new
+    # name the user's config lacks, the old name's value is spliced into the
+    # new name's slot verbatim, and the variable is reported as "renamed"
+    # (its old-name entry is never reported as removed). If the user's config
+    # has BOTH names, the new name's value wins and the old name simply
+    # disappears with the old line.
     if overrides is None:
         overrides = set()
     template_assigns = collect_assignments(template_src)
@@ -127,13 +147,21 @@ def merge_config(template_src, user_src, overrides=None):
     preserved = []      # user value was kept (and differed from template default)
     unchanged = []      # variable present in both, values already match
     added = []          # template introduced this; user didn't have it
+    renamed = []        # user had this under its OLD name; value carried to the new name
     overridden = []     # user value existed but was force-replaced with template value
     for name, template_value_node in template_assigns.items():
+        source_name = name
         if name not in user_assigns:
-            added.append(name)
-            continue
+            old_name = _RENAMED_FROM.get(name)
+            if old_name and old_name in user_assigns:
+                # The template renamed this variable and the user's config
+                # still has the old name — carry the old value forward.
+                source_name = old_name
+            else:
+                added.append(name)
+                continue
 
-        user_value_node = user_assigns[name]
+        user_value_node = user_assigns[source_name]
         user_text = ast.get_source_segment(user_src, user_value_node)
         template_text = ast.get_source_segment(template_src, template_value_node)
         if user_text is None or template_text is None:
@@ -145,8 +173,10 @@ def merge_config(template_src, user_src, overrides=None):
             unchanged.append(name)
             continue
 
-        if name in overrides:
-            # Template value wins — do NOT add a splice replacement.
+        if name in overrides or source_name in overrides:
+            # Template value wins — do NOT add a splice replacement. Checking
+            # source_name too covers override entries written with the
+            # variable's pre-rename name.
             overridden.append(name)
             continue
 
@@ -157,9 +187,18 @@ def merge_config(template_src, user_src, overrides=None):
             template_value_node.end_col_offset,
             user_text,
         ))
-        preserved.append(name)
+        if source_name != name:
+            renamed.append(name)
+        else:
+            preserved.append(name)
 
-    removed = [n for n in user_assigns if n not in template_assigns]
+    # Old-name entries whose new name exists in the template were migrated
+    # above — they must not be reported as (scary) removed variables.
+    removed = [
+        n for n in user_assigns
+        if n not in template_assigns
+        and not (n in RENAMES and RENAMES[n] in template_assigns)
+    ]
     new_source = splice(template_src, replacements)
 
     # Sanity check: the result should still parse.
@@ -168,6 +207,7 @@ def merge_config(template_src, user_src, overrides=None):
     return new_source, {
         "total": len(template_assigns),
         "preserved": preserved,
+        "renamed": renamed,
         "unchanged": unchanged,
         "added": added,
         "overridden": overridden,
@@ -213,6 +253,10 @@ def main():
     print(f"   • {len(report['preserved'])} values preserved from your existing config")
     for n in report["preserved"]:
         print(f"       ~ {n}")
+    if report["renamed"]:
+        print(f"   • {len(report['renamed'])} variable(s) renamed (old-name values carried over)")
+        for n in report["renamed"]:
+            print(f"       ~ {n}")
     print(f"   • {len(report['unchanged'])} values already matched the template")
     print(f"   • {len(report['added'])} new variables pulled in from template defaults")
     for n in report["added"]:

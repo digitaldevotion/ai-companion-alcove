@@ -3,11 +3,21 @@
 # Copyright (C) 2026 Robert Shea
 # This software is distributed as FREEWARE. Please refer to the readme.txt file for more information.
 # ============================================
+# NOTE: This is the TEMPLATE that config.py is sourced from. When a code
+# change adds, changes, or removes any setting, update BOTH this file and
+# config.py so the two stay in sync.
 import os
-from pathlib import Path
+from pathlib import Path  # noqa: F401 - upgraded settings can contain Path expressions
+
+# --- AUTO-UPDATE ---
+# True = at startup, offer to download+upgrade when a newer version is found. 
+# False = only ADVISE about the new version (no download prompt)
+# for servers with auto-run scripts where an interactive prompt would hang the launch.
+
+CHECK_FOR_UPDATES_AT_STARTUP = True  
+INSTALL_BRANCH = 1
 
 ##### -------------------- LLM API PROVIDER KEYS, IDs, ETC  --------------------
-
 # "openrouter" or "nanogpt"
 PROVIDER = os.getenv("PROVIDER", "openrouter")
 
@@ -18,9 +28,17 @@ NANOGPT_KEY = os.getenv("NANOGPT_KEY", "")
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "REPLACE_WITH_ELEVENLABS_API_KEY")
 
 # --- MODEL SETTINGS ---
-CURRENT_TEXT_MODEL = "z-ai/glm-5.1"
+CURRENT_TEXT_MODEL = "z-ai/glm-5.3-flash"
 CURRENT_IMAGE_MODEL = "google/gemini-3.1-flash-image-preview"
-CURRENT_VIDEO_MODEL = "minimax/hailuo-3"  # OpenRouter default. nanoGPT alternative: "minimax-h3".
+CURRENT_VIDEO_MODEL = "google/gemini-omni-1.2-flash"  # OpenRouter default. nanoGPT alternative: "google/gemini-omni-flash/v1.2".
+
+# Lightweight "logic" model for one-off background queries (modules/llm_query.py).
+# OpenRouter (the default provider) uses the "~" prefix, which routes to the
+# model's default provider and bypasses account-level routing preferences.
+# nanoGPT uses the bare Anthropic ID.
+LIGHTWEIGHT_LOGIC_MODEL = "~anthropic/claude-haiku-latest"
+if PROVIDER.lower() == "nanogpt":
+    LIGHTWEIGHT_LOGIC_MODEL = "anthropic/claude-haiku-latest"
 
 # --- WEBSEARCH SETTINGS ---
 # The <websearch> tool makes its own OpenRouter call with this fixed model,
@@ -38,9 +56,24 @@ WEBSEARCH_MAX_RESULTS = 10  # 1-25 results per search call
 WEBSEARCH_FALLBACK = os.getenv("WEBSEARCH_FALLBACK", "on_failure")  # on_failure|off
 
 # --- VOICE MODEL SETTINGS ---
-ELEVENLABS_VOICE_MODEL = "eleven_flash_v2_5"  # Low-latency conversational model
-ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "REPLACE_WITH_ELEVENLABS_VOICE_ID")
-CURRENT_VOICE_TEXT_MODEL = "z-ai/glm-5.1"
+# Voice mode backend provider. Supports 'elevenlabs' or 'openrouter' only.
+# Feature is optional; leave blank ("") to disable voice mode entirely. If you enable
+VOICE_MODE_PROVIDER = "openrouter"
+
+# -- ElevenLabs TTS model settings
+#VOICE_TTS_MODEL = "eleven_v4_turbo"  # High quality model
+#VOICE_TTS_MODEL = "eleven_flash_v2_5"  # Low-latency conversational model
+# -- ElevenLabs voice transcriptions 
+# VOICE_TRANSCRIPTION_MODEL = "scribe_v2"
+
+# -- OpenRouter TTS model settings
+VOICE_TTS_MODEL = "elevenlabs/eleven-v4-turbo"  # High quality model
+#VOICE_TTS_MODEL = "elevenlabs/eleven-flash-v2.5"  # Low-latency conversational model
+# -- OpenRouter voice transcriptions
+VOICE_TRANSCRIPTON_MODEL = "elevenlabs/scribe-v2"
+
+VOICE_ID = os.getenv("VOICE_ID", "REPLACE_WITH_VOICE_ID")
+VOICE_CURRENT_TEXT_MODEL = "z-ai/glm-5.3-flash"
 
 ##### -------------------- LLM DEFAULTS  --------------------
 ##### (YOU CAN CHANGE THESE SETTINGS HERE OR OVERRIDE WITH ! COMMANDS ON A CHANNEL BY CHANNEL BASIS)
@@ -59,16 +92,22 @@ MAX_TOKENS = 0
 TEMPERATURE = 1.0
 TOP_K = 0
 
-MAXIMIZE_AVAILABLE_CONTEXT = False  # True = vector search, runcmd, readweb use full available context budget (more API costs); False = use legacy hard caps
-
 MAX_TOOL_ROUNDS = 16  # Max chained tool rounds per user turn (runcmd/readweb follow-ups) before the bot stops looping
+
+CRON_MAX_RETRIES = 3  # Max consecutive failures for a cron task slot before it is abandoned and a channel notice is posted
 
 MIN_RESPONSE_SECONDS = 0       # Minimum seconds to wait before showing typing indicator
 MAX_RESPONSE_SECONDS = 5       # Maximum seconds; set to 0 or < MIN to disable delay
 
 ANCHORS_ALLOW_AUTO_REMOVE = True  # When False, <manageAnchor action="remove"> directives are ignored (add/update still auto-apply)
 
-TIMEZONE_OFFSET = -6 
+TIMEZONE_OFFSET = "local"  # "local" = server's own timezone (DST-aware; the machine running Alcove), or a fixed UTC offset in hours (e.g. -6)
+
+#### -------------------- TOOL MEMORY USAGE --------------------
+MAXIMIZE_AVAILABLE_CONTEXT = True  # True = vector search, runcmd, readweb use full available context budget (more API costs); False = use the capped limits below
+TOOL_RESULT_MIN_BYTES = 65536  # Per-result cap for runcmd/readfile/readweb/websearch/attachFileToChannel text when MAXIMIZE_AVAILABLE_CONTEXT is False: the LARGER of this (64 KiB) and TOOL_RESULT_BUDGET_FRACTION of the remaining context
+TOOL_RESULT_BUDGET_FRACTION = 0.15  # See above (0.15 = 15% of the context still available)
+
 
 ##### -------------------- LOADED TOOL DEFINITION FILES! --------------------
 ##### REMOVE ANY ENTRIES (EXCEPT THE FIRST ONE) YOU'RE NOT COMFORTABLE WITH RUNNING!
@@ -108,7 +147,7 @@ SEARCH_REFERENCES_ENABLED = True
 SEARCH_REFERENCE_LOCATIONS = [
 ]
 SEARCH_REFERENCES_HIGH_CARDINALITY_ONLY = True  # True = extract high-value keywords before vector search (skips low-value filler); False = pass raw prompt directly
-SEARCH_REFERENCES_DISTANCE_THRESHOLD = 0.4      # Max cosine distance for vector search results (0=identical, 2=opposite); lower = stricter matching. Lowered from 0.65 to 0.5 for bge-m3 — its 1024-dim embeddings compress distances into a tighter band (0.3–0.55) than MiniLM's 384-dim space (0.4–0.8), so the old threshold let everything through. At 0.5, the vector pass only contributes for strong semantic matches; the keyword pass handles common-term retrieval.
+SEARCH_REFERENCES_DISTANCE_THRESHOLD = 0.55      # Max cosine distance for vector search results (0=identical, 2=opposite); lower = stricter matching. Calibrated for bge-m3 with its native CLS-pooled embeddings (INDEX RECIPE pooling="cls" in modules/vectors.py): in a small test, correct matches measured roughly 0.15-0.40 and unrelated text mostly 0.45+, so 0.5 is a starting value that should be verified against real queries. Re-check this value whenever the embedding model or pooling changes. The keyword pass handles exact-term retrieval.
 SEARCH_REFERENCES_KEYWORD_SELECTIVITY = 0.10    # Keywords matching more than this fraction of chunks are "too common" and their chunks are dropped unless also matched by a selective keyword
 SEARCH_REFERENCES_MAX_RETURN_BYTES = 32767      # Hard cap on total bytes returned from search, across keyword + vector + neighbor results to prevent context flooding with large datasets 
                                                 # (0 = no hard cap, use context budget only; set e.g. 500000 to limit to ~500KB regardless of context window size)
@@ -128,6 +167,10 @@ LIVE_VOICE_MIN_UTTERANCE_MS = 1000
 
 # --- PUSH-TO-TALK VOICE ---
 STANDARD_VOICE_MIN_UTTERANCE_MS = 1000
+VOICE_TOOL_DELAY_SECONDS = 2.0  # LIVE VOICE ONLY: seconds between the spoken response's TTS audio actually starting to play in Discord and executing that response's tool directives (the audio keeps playing while tools run). 0 = run tools as soon as the audio starts. Responses with no text to speak run their tools immediately regardless.
+
+# Short directive embedded in the voice-mode tag on voice turns, e.g. "(live_voice_mode - <this text>)". Blank ("") = plain mode tag.
+VOICE_MODE_INJECTION_PROMPT = "keep your next response shorter for better interactive chats"
 
 
 ##### -------------------- IDLE ACTION TIMERS --------------------
@@ -158,7 +201,7 @@ LIVE_JOURNAL_PROMPT = """Can you please use the autojournal tool to write a mean
         * Any prompts I ask you to generate
         * Mode information or changes
         * Explicit sexual details (high level only)"""
-
+ 
 LIVE_JOURNAL_PERM_PROMPT = """Can you please use the permJournal tool to write a meaningful 250-300 word summary of our time together since the beginning of the conversation history above or since the last autoJournal/permJournal tools calls (whichever is most recent). Focus on the most important details, without losing nuance, and write it in third person.
 
 This is a PERMANENT journal entry — it will never be archived or truncated, so focus on things you want to remember forever.
@@ -185,6 +228,34 @@ VIDEO_LITTERBOX_EXPIRE = "72h"     # litterbox retention ("1h" / "12h" / "24h" /
 VIDEO_OUTPUT_DIR = ""              # "" → <project_root>/output/videos
 VIDEO_RETENTION_DAYS = 7           # Videos older than this are auto-deleted from the output directory
 
+##### -------------------- IMAGE DELIVERY --------------------
+# Generated images are always saved locally to IMAGE_OUTPUT_DIR
+# (or <project_root>/output/images if empty).
+IMAGE_OUTPUT_DIR = ""              # "" → <project_root>/output/images
+IMAGE_RETENTION_DAYS = 7           # Images older than this are auto-deleted from the output directory
+
+##### -------------------- DATA RETENTION --------------------
+# The daily purge task (modules/purge.py, 00:05) enforces these retention windows
+LOG_RETENTION_DAYS = 15            # files in logs/ (launcher, install/upgrade, input watchdog) older than this are auto-deleted
+DIAG_RETENTION_DAYS = 7            # !debug dumps older than this are auto-deleted from the diag directory
+EVENT_RETENTION_DAYS = 7           # event_*.json files older than this are auto-deleted from input/
+PRUNE_MIN_AGE_DAYS = 180           # Days of inactivity (messages, anchors, or last_touched heartbeat) before an orphaned channel's data is pruned at 00:05 daily
+
+##### -------------------- ALCOVE AWARE / INPUT FILE PROCESSING --------------------
+# Hard cap on the combined byte size of the input-stream TEXT output files
+# (context_temp_*.txt + context_keep_*.txt) per turn. Images are not counted
+# here (only their short "[image attached: ...]" marker lines are). On
+# violation, the text files are moved to the errors/ archive and neither
+# INPUT_TEMP_DATA nor INPUT_KEEP_DATA is injected/saved that turn; this also
+# discards that turn's input-stream images.
+INPUT_STREAM_MAX_TOTAL_BYTES = 32767
+# Separate budget for input-stream IMAGES: raw file bytes across ALL events in
+# a turn (no image count limit; base64 adds ~33% in the request). Filled in
+# event order (urgent first, then newest first). An image that doesn't fit is
+# omitted, but its event text is still delivered with a note. Independent of
+# INPUT_STREAM_MAX_TOTAL_BYTES, except that a text violation drops the images too.
+INPUT_STREAM_MAX_IMAGE_BYTES = 8 * 1024 * 1024
+
 ##### -------------------- EXPERIMENTAL / POSSIBLY BROKEN TEST FEATURES  --------------------
 ##### DO NOT MODIFY ANYTHING BELOW THIS LINE!
 #####
@@ -193,4 +264,21 @@ DIRECT_REPLIES_ONLY = False
 # Leave blank ("") to allow anyone to use ! commands.
 AUTHORIZED_HUMAN_DISCORD_USERNAME = ""
 DISPLAY_CMD_OUTPUT = False
-SEARCH_REFERENCES_SEMANTIC_DEPTH = 5  # number of semantic equivalents requested per search term. Only for original search mechanism.
+SEARCH_REFERENCES_SEMANTIC_DEPTH = 5  # number of semantic equivalents requested per search term
+
+##### -------------------- HAPTIC DEVICE CONTROL (EXPERIMENTAL) --------------------
+# Intimate/haptic hardware control via the Buttplug protocol (https://buttplug.io).
+# Your companion controls connected devices with the <haptic> tool; you manage the
+# integration per channel from Discord with !haptics / !noHaptics (enable/disable
+# for that channel, persisted) and !haptics status / scan / stop (supervision).
+#
+# Requirements:
+#   1. Intiface Central installed and running with its server started
+#      (https://intiface.com/central). Connect/pair your devices there — or
+#      enable its built-in Simulated Devices (App Modes -> Engine -> Advanced
+#      settings) to test without hardware.
+#   2. The `buttplug` pip package (installed automatically by utils/install_deps.py).
+HAPTIC_ENABLED = False                     # Default for channels with no !haptics/!noHaptics setting. False = tool hidden from the companion AND directives refused (until a channel enables it)
+HAPTIC_SERVER_WS = "ws://127.0.0.1:12345"  # Intiface Central default websocket address
+HAPTIC_MAX_INTENSITY = 100                 # 0-100 hard cap on vibration intensity the bot will send
+HAPTIC_AUTO_STOP_SECONDS = 30              # Hard cap on vibration duration per command (dead-man timer: every command self-stops)

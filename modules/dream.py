@@ -113,9 +113,6 @@ class DreamGenerator:
             'a radio broadcast barely caught'
         ]
 
-    def get_random_element(self, array):
-        return random.choice(array)
-
     def get_non_repeating_element(self, array, category, depth_override=None):
         depth = depth_override if depth_override is not None else DREAM_REPEAT_AVOIDANCE_DEPTH
         if category not in DreamGenerator._recent_picks:

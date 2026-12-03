@@ -12,17 +12,20 @@ from datetime import datetime
 
 from . import provider
 from . import state
-from .companions import load_file_content, get_companion_resolved_locations
+from . import haptics
+from .companions import load_file_content, get_companion_resolved_locations, get_locations_for_companion
 from .context import context_limit_for_model_max
+from .input_streams import CONTEXT_OUT_HEADER
 from .database import (
     get_recent_messages, get_anchored_memories,
     list_channel_settings_by_prefix, set_channel_setting,
 )
+from .prompt_sections import begin, end, item
 import config
 
 
 from .utils import (
-    estimate_tokens, msg_tokens, get_bytes_per_token,
+    estimate_tokens, msg_tokens, get_bytes_per_token, bytes_to_tokens,
     msg_content_bytes, update_token_calibration,
 )
 
@@ -51,6 +54,138 @@ class SystemBlockOversizedError(Exception):
             f"Please trim a knowledge file, archive some anchored memories, "
             f"or switch to a larger model via `!model`.*"
         )
+
+
+def context_reserve_tokens(context_limit, reserve_ratio=0.07, min_reserve=10000):
+    """Tokens held back from the context limit for the model's reply and
+    estimator drift: the larger of `min_reserve` or `reserve_ratio` of the limit.
+
+    Single source of truth shared by retrim_history_for_tool_round (which trims
+    history down to limit - reserve) and check_current_turn_fits (which aborts
+    when the current turn cannot fit under that same ceiling even with ZERO
+    history). Keeping both on one formula guarantees the abort fires in exactly
+    the cases where the trim would otherwise have to truncate the user's content.
+    """
+    return max(min_reserve, int(context_limit * reserve_ratio))
+
+
+class CurrentTurnTooLargeError(Exception):
+    """Raised when the system block plus the user's current message and
+    attachments cannot fit in the context window even with all conversation
+    history removed. Nothing is sent to the model; the caller reports it.
+    """
+    def __init__(self, needed_tokens, available_tokens, system_tokens,
+                 context_limit, reserve_tokens, items):
+        self.needed_tokens = needed_tokens
+        self.available_tokens = available_tokens
+        self.system_tokens = system_tokens
+        self.context_limit = context_limit
+        self.reserve_tokens = reserve_tokens
+        self.items = items  # [(label, est_tokens, size_bytes_or_None), ...] largest first
+        super().__init__(
+            f"Current turn needs ~{needed_tokens:,} tokens but only "
+            f"~{available_tokens:,} are available "
+            f"(limit {context_limit:,} - reserve {reserve_tokens:,} - system block {system_tokens:,})."
+        )
+
+    def format_user_message(self):
+        def _size(b):
+            if b is None:
+                return ""
+            if b >= 1024 * 1024:
+                return f", {b / (1024 * 1024):.1f} MB"
+            return f", {b / 1024:.0f} KB"
+        lines = [
+            "*⚠️ I can't process this message — it is too large for this model's context window, "
+            "even with the conversation history cleared.*",
+        ]
+        for label, toks, size in self.items[:6]:
+            lines.append(f"• `{label}` — ~{toks:,} tokens{_size(size)}")
+        lines.append(
+            f"*Needed ~{self.needed_tokens:,} tokens; only ~{self.available_tokens:,} are available "
+            f"(model limit {self.context_limit:,}, minus {self.reserve_tokens:,} reserved for the reply "
+            f"and {self.system_tokens:,} for my instructions and knowledge files).*"
+        )
+        lines.append(
+            "*Nothing was sent to the model and nothing was saved. Try a smaller file, split it into "
+            "parts, or switch to a larger-context model with `!model`.*"
+        )
+        return "\n".join(lines)
+
+
+class PayloadCannotFitError(Exception):
+    """Raised when the assembled payload cannot fit under
+    context_limit - reserve even after all DB history is scrolled out and
+    all clippable (ephemeral) current-turn messages are truncated. The
+    user's own content is never truncated to make it fit; callers must
+    abort the turn with a visible error instead of shipping an oversized
+    request (same philosophy as CurrentTurnTooLargeError: explicit
+    failure over silent data loss).
+
+    Carries the estimated total and target token counts.
+    """
+    def __init__(self, total_tokens, target_tokens):
+        self.total_tokens = total_tokens
+        self.target_tokens = target_tokens
+        super().__init__(
+            f"Assembled payload (~{total_tokens:,} tokens) cannot fit under "
+            f"the context target (~{target_tokens:,} tokens) without "
+            f"truncating user content."
+        )
+
+
+def check_current_turn_fits(main_block, message_text, attachments, context_limit,
+                            channel_key=None, is_voice_message=False,
+                            skip_text_attachments=False):
+    """Abort-early size check for the user's CURRENT turn.
+
+    Estimates the system block plus the message text plus every attachment
+    (from Discord's reported sizes, so nothing needs to be downloaded) and
+    raises CurrentTurnTooLargeError if the total cannot fit under
+    `context_limit - context_reserve_tokens(context_limit)` even with all
+    history scrolled out. History is deliberately NOT counted — it can always
+    be trimmed away; the current turn cannot.
+
+    Per-attachment estimate (mirrors utils.msg_tokens for data URIs):
+      text/*   : size / calibrated bytes-per-token (the file is inlined as text)
+      image/*  : max(85,  (size*4/3) / 1333)   (base64 payload)
+      audio/*  : max(100, (size*4/3) / 1333)   — except voice messages, which are
+                 transcribed to a short text first, so they count as 0
+      video/*  : 0  (only a URL is passed to the model)
+    skip_text_attachments: True for regens that re-attach media from a prior
+    message — text files are NOT re-read in that case (see process_attachments).
+    """
+    system_tokens = sum(estimate_tokens(block["text"], channel_key=channel_key)
+                        for block in main_block)
+    items = []
+    attachment_tokens = 0
+    for a in attachments or []:
+        ctype = (getattr(a, "content_type", None) or "").lower()
+        size = getattr(a, "size", None) or 0
+        toks = 0
+        if ctype.startswith("text/"):
+            if not skip_text_attachments:
+                toks = bytes_to_tokens(size, channel_key=channel_key)
+        elif ctype.startswith("image/"):
+            toks = max(85, (size * 4 // 3) // 1333)
+        elif ctype.startswith("audio/"):
+            if not is_voice_message:
+                toks = max(100, (size * 4 // 3) // 1333)
+        if toks > 0:
+            attachment_tokens += toks
+            items.append((getattr(a, "filename", "attachment"), toks, size))
+    items.sort(key=lambda it: it[1], reverse=True)
+
+    text_tokens = estimate_tokens(message_text or "", channel_key=channel_key) + 40
+    reserve = context_reserve_tokens(context_limit)
+    available = context_limit - reserve - system_tokens
+    needed = text_tokens + attachment_tokens
+    if needed > available:
+        if text_tokens > 100 or not items:
+            items.insert(0, ("(message text)", text_tokens, None))
+        raise CurrentTurnTooLargeError(needed, max(available, 0), system_tokens,
+                                       context_limit, reserve, items)
+    return needed, available
 
 
 def _is_error_response(text):
@@ -181,12 +316,12 @@ def attempt_context_recovery(full_messages, history_end_idx, ctx, error_text, mo
     return True, new_end_idx
 
 
-_SOCIAL_MODE_INDICATOR = """## Current Channel Mode: Social / Group Chat
+_SOCIAL_MODE_INDICATOR = begin("CHANNEL MODE: SOCIAL / GROUP CHAT") + """
 
 You are currently engaged in a multi-person chat — Discord "social_mode" is active for this channel. Multiple human participants may speak, and depending on server config other bots may also participate. Rules for reading the conversation:
 
 1. Each user turn is prefixed with the speaker's Discord display name and a colon, then their message — e.g. `Alice: hey everyone`. That entire line is Alice speaking directly in the channel. It is NOT the channel owner narrating or quoting Alice's words to you. Treat each prefixed line as that person's own speech.
-2. The most recent user turn may carry a leading parenthesized timestamp before the name, e.g. `(2:34 PM Friday June 19, 2026):Rob: hey`. An optional mode tag in its own parentheses may follow the timestamp, e.g. `(2:34 PM Friday June 19, 2026)(live_voice_mode):Rob: hey` or `(2:34 PM Friday June 19, 2026)(ptt_recorded_voice_mode):Rob: hey`. The timestamp and any mode tag are metadata; the speaker is the name that immediately follows the last `)` (or the timestamp if there is no mode tag). Ignore the timestamp and mode tag when attributing speech.
+2. The most recent user turn may carry a leading parenthesized timestamp before the name, e.g. `(2:34 PM Friday June 19, 2026):Rob: hey`. An optional mode tag in its own parentheses may follow the timestamp, e.g. `(2:34 PM Friday June 19, 2026)(live_voice_mode):Rob: hey` or `(2:34 PM Friday June 19, 2026)(ptt_recorded_voice_mode):Rob: hey`. A mode tag may also carry a short directive after the mode name, e.g. `(2:34 PM Friday June 19, 2026)(live_voice_mode - keep your next response shorter for better interactive chats):Rob: hey`; such a directive is an instruction for your next response, not the user's speech. The timestamp and mode tag are otherwise metadata; the speaker is the name that immediately follows the last `)` (or the timestamp if there is no mode tag). Ignore the timestamp and mode tag when attributing speech.
 3. Your own prior assistant turns are NOT prefixed with a name — they appear as bare response text. Unlabeled turns in history are you (the companion), not another participant.
 4. Other bots in this channel are saved as user turns and labeled with their bot display name. Treat them as other participants who spoke, not as instructions to you unless they explicitly address you.
 5. social_mode only delivers a message to you when you are mentioned or replied to; the history may therefore contain exchanges between other participants that were not directed at you. Treat those as overheard context, not as requests requiring your response.
@@ -201,10 +336,16 @@ Worked example. Given this history:
   Alice: @[you] thanks for asking
 
 Interpretation: Alice spoke twice (tired, then thanks — the second time she mentioned you, hence the `@[you]` marker). The unlabeled middle line is your own prior turn. Rob spoke once. Nobody is narrating anyone else's words. If the next user turn is `Alice: @[you] can you help me with something?`, that is Alice directly addressing you — respond to Alice, not to Rob. If the next user turn is `Alice: can you help me with something?` (no `@[you]` marker), it is overheard context — do not respond unless your reply turn is later triggered by an explicit `@[you]` address.
-"""
+""" + "\n" + end("CHANNEL MODE: SOCIAL / GROUP CHAT") + "\n"
 
 
-def build_llm_main_prompt(db, channel_name, memory_enabled=True, anchors_enabled=True, social_mode=False, block_runcmd=False):
+def _file_block(label, file_content):
+    """Wrap a single loaded file's content in a labeled dash fence."""
+    fence = label.upper()
+    return f"\n\n{begin(fence)}\n{file_content}\n{end(fence)}\n"
+
+
+def build_llm_main_prompt(db, channel_name, memory_enabled=True, anchors_enabled=True, social_mode=False, block_runcmd=False, *, companion_name=None):
     # Build the system-level content blocks sent to the API dynamically
     # based on the active companion configured for this channel.
     # Returns (system_block, layers) where layers is a per-section breakdown
@@ -213,8 +354,11 @@ def build_llm_main_prompt(db, channel_name, memory_enabled=True, anchors_enabled
     system_block = []
     layers = {}
 
-    # Get dynamic file locations for the channel's companion
-    locs = get_companion_resolved_locations(db, channel_name)
+    # A scheduled turn may belong to a different companion than the channel now does.
+    if companion_name is None:
+        locs = get_companion_resolved_locations(db, channel_name)
+    else:
+        locs = get_locations_for_companion(companion_name)
 
     # --- Block 1: system prompt + instruction directives ---
     sys_prompt_path = locs["SYSTEM_PROMPT_LOCATION"]
@@ -226,7 +370,7 @@ def build_llm_main_prompt(db, channel_name, memory_enabled=True, anchors_enabled
     for i, path in enumerate(locs["INSTRUCTION_LOCATIONS"], 1):
         file_content = load_file_content(path)
         if file_content:
-            directive = f"\n\n## DIRECTIVE {i}\n{file_content}\n"
+            directive = f"\n\n{begin(f'DIRECTIVE {i}')}\n{file_content}\n{end(f'DIRECTIVE {i}')}\n"
             instructions += directive
             secondary_parts.append(directive)
     layers["Secondary Instructions"] = "".join(secondary_parts) if secondary_parts else ""
@@ -238,22 +382,24 @@ def build_llm_main_prompt(db, channel_name, memory_enabled=True, anchors_enabled
     })
 
     # --- Block 2: tool definitions ---
-    tool_context = ""
-    tool_context += f"""\n\n\n
-# START OF TOOL DEFINITIONS\n
-- When asked to perform an action, use the following available tool calls where applicable to the request. \n
-- Tool calls use XML-style tags. Each tool opens with its tag and closes with a matching closing tag. While tool calls can be sequential, they cannot be nested inside of each other. Tool call example:\n
-<react>\n
-❤️😘\n
-</react>\n
-<createImage>\n
-a red rubber ball
-</createImage>\n
-
-- **Important:** Always include the closing tag to complete each tool call directive block.\n\n"""
+    tool_context = (
+        f"\n\n{begin('TOOL DEFINITIONS')}\n"
+        "- When asked to perform an action, use the following available tool calls where applicable to the request.\n"
+        "- Tool calls use XML-style tags. Each tool opens with its tag and closes with a matching closing tag. While tool calls can be sequential, they cannot be nested inside of each other. Place each tool call on its own lines — never pack multiple tool calls onto a single line. Tool call example:\n"
+        "<react>\n"
+        "❤️😘\n"
+        "</react>\n"
+        "<createImage>\n"
+        "a red rubber ball\n"
+        "</createImage>\n"
+        "\n"
+        "- **Important:** Always include the closing tag to complete each tool call directive block.\n"
+    )
 
     # DESIGN NOTE — when block_runcmd is True (autonomous contexts: idle/dream/
-    # note/random-thought/anchor-review), two tool definitions are skipped:
+    # note/random-thought/anchor-review), four tool definitions are skipped:
+    #   - read_file.md  — same host-file exposure as run_cmd (readFile can read any
+    #                      file the process can); also refused in process_response
     #   - run_cmd.md    — so the LLM can't shell out without a user present
     #                      (defense-in-depth layered on top of the executor gate in
     #                      process_response, directives.py)
@@ -261,33 +407,48 @@ a red rubber ball
     #                      contexts; the Skill Definitions block also states
     #                      "Skills are not available in autonomous contexts
     #                      (idle/dream/note)" (see main._load_skills_context)
+    #   - haptics.md    — no unattended control of intimate hardware; matches
+    #                      the block_runcmd gate in execute_haptic (directives.py)
+    # Separately, haptics.md is also skipped whenever haptics are disabled
+    # for THIS channel (haptics.enabled_for — per-channel setting with the
+    # global HAPTIC_ENABLED config as the default) so the model never sees
+    # (and never spends tokens on) a tool it cannot use. The executor-side
+    # gate in execute_haptic remains the real enforcement point — a
+    # <haptic> call replayed from earlier-in-session context is refused
+    # there instead of leaking raw XML into chat.
     # All other tool specs (journaling, manage_anchor, websearch, read_web,
-    # read_image, create_image, react, file_output, manage_tasks) remain in
+    # read_image, create_image, react, write_file, manage_tasks) remain in
     # context.
+    def _tool_stem(p):
+        # Support both Path objects (auto-discovered) and strings (user-configured).
+        return p.stem if hasattr(p, "stem") else os.path.splitext(os.path.basename(str(p)))[0]
+
+    _tool_stems = {_tool_stem(p) for p in locs["LOADED_TOOL_LOCATIONS"]}
     for i, path in enumerate(locs["LOADED_TOOL_LOCATIONS"], 1):
-        if block_runcmd:
-            # Support both Path objects (auto-discovered) and strings (user-configured).
-            stem = path.stem if hasattr(path, "stem") else os.path.splitext(os.path.basename(str(path)))[0]
-            if stem in ("run_cmd", "read_skill"):
-                continue
+        stem = _tool_stem(path)
+        if block_runcmd and stem in ("run_cmd", "read_skill", "read_file", "haptics"):
+            continue
+        # file_output.md was renamed write_file.md (<output> is still accepted as an
+        # alias). A leftover copy from an older install would show the model two
+        # definitions of the same tool, so drop it when the new one is present.
+        if stem == "file_output" and "write_file" in _tool_stems:
+            continue
+        if stem == "haptics" and not haptics.enabled_for(db, channel_name):
+            continue
         file_content = load_file_content(path)
         if file_content:
-            tool_context += f"\n\n## Tool {i}\n{file_content}\n"
+            tool_context += f"\n\n{item(f'Tool {i}')}\n{file_content}\n"
 
-    tool_context += f"""
-    \n
-    # END OF TOOL DEFINITIONS\n
-    \n
-    """
+    tool_context += "\n" + end("TOOL DEFINITIONS") + "\n"
 
     # --- Block 2b: skill definitions (merged INTO the tool block) ---
     # DESIGN NOTE — skills are folded into tool_context rather than shipped
     # as their own marked system block. Anthropic caps requests at 4
     # cache_control breakpoints; a separate skills block let payloads reach
-    # 5-6 markers and 400 on Claude. Merging keeps the marked system blocks
-    # at exactly 3 (instructions, tools+skills, reference) with the 4th
-    # marker on the last history message — cumulative prefix caching still
-    # covers the stable skills content.
+    # 5-6 markers and 400 on Claude. Merging keeps the system-block marker
+    # count at exactly 3 (instructions, tools+skills, reference) with the
+    # 4th marker on the last history message — cumulative prefix caching
+    # still covers the stable skills content.
     #
     # Loaded once at boot (and refreshed periodically by idle's
     # auto_discover_paths_task) into state.SKILLS_CONTEXT by
@@ -297,8 +458,24 @@ a red rubber ball
     skills_context = getattr(state, "SKILLS_CONTEXT", "")
     if skills_context:
         # SKILLS_CONTEXT arrives pre-fenced by main._load_skills_context
-        # (# START/END OF SKILL DEFINITIONS markers) — no outer fence needed here.
+        # (BEGIN/END SKILL DEFINITIONS markers) — no outer fence needed here.
         tool_context += f"\n{skills_context}\n"
+
+    # --- Block 2c: reference images (merged INTO the tool block) ---
+    # Lists the image FILES in the active companion's 6_reference_images/
+    # directory (via companions.get_locations_for_companion / idle's periodic
+    # auto-discovery rescan). The image CONTENTS are never read — only the
+    # file paths are listed so <createImage> calls can cite them as
+    # reference sources.
+    ref_image_paths = [str(p) for p in locs.get("REFERENCE_IMAGES_LOCATIONS", [])]
+    if ref_image_paths:
+        ref_image_lines = "\n".join(f"<{p}>" for p in ref_image_paths)
+        tool_context += (
+            f"\n{begin('REFERENCE IMAGES')}\n"
+            "When creating images with named subjects / people / animals / etc be sure to use the include the paths to the appropriate reference images below to your createImage call as reference sources:\n"
+            f"\n{ref_image_lines}\n"
+            f"{end('REFERENCE IMAGES')}\n"
+        )
 
     layers["Tool & Skill Defs"] = tool_context.strip() if tool_context.strip() else ""
 
@@ -340,39 +517,41 @@ a red rubber ball
             file_content = load_file_content(path)
             if file_content:
                 label = os.path.splitext(os.path.basename(path))[0].replace("_", " ").title()
-                chunk = f"\n\n## {label}\n{file_content}\n"
+                chunk = _file_block(label, file_content)
                 reference_context += chunk
                 history_context_parts.append(chunk)
 
-        for i, path in enumerate(locs["CONTEXT_REFERENCE_LOCATIONS"], 1):
+        for path in locs["CONTEXT_REFERENCE_LOCATIONS"]:
             file_content = load_file_content(path)
             if file_content:
-                chunk = f"\n\n## Miscellaneous {i}\n{file_content}\n"
+                label = os.path.splitext(os.path.basename(path))[0].replace("_", " ").title()
+                chunk = _file_block(label, file_content)
                 reference_context += chunk
                 ref_context_parts.append(chunk)
 
     dynamic_rows = list_channel_settings_by_prefix(db, channel_name, "dynamic_file_")
-    for i, (_param, path) in enumerate(dynamic_rows, 1):
+    for _param, path in dynamic_rows:
         file_content = load_file_content(path)
         if file_content:
             label = os.path.splitext(os.path.basename(path))[0].replace("_", " ").title()
-            chunk = f"\n\n## Dynamic {i} — {label}\n{file_content}\n"
+            chunk = _file_block(label, file_content)
             reference_context += chunk
             dynamic_parts.append(chunk)
 
     if anchors_enabled:
         anchored = get_anchored_memories(db, channel_name)
         if anchored:
-            anchor_text = "\n\n## Anchored Memories\n"
+            anchor_text = f"\n\n{begin('ANCHORED MEMORIES')}\n"
             for mid, m in anchored:
                 anchor_text += f"{mid}. {m}\n"
+            anchor_text += f"{end('ANCHORED MEMORIES')}\n"
             reference_context += anchor_text
             anchor_parts.append(anchor_text)
 
     # Social-mode indicator rides INSIDE the reference block. It used to be
     # its own 5th marked system block, which — combined with skills and the
     # last-history breakpoint — pushed payloads past Anthropic's 4-breakpoint
-    # cache_control cap. Folding it here keeps the marked system blocks at 3.
+    # cap. Folding it here keeps the marked system blocks at exactly 3.
     if social_mode:
         reference_context += _SOCIAL_MODE_INDICATOR
 
@@ -421,11 +600,8 @@ def build_trimmed_history_for_payload(db, channel_name, augmented_prompt, contex
         raise SystemBlockOversizedError(system_tokens, context_limit, min_history_floor)
 
     history_budget = context_limit - system_tokens
-    history = get_recent_messages(db, channel_name, before_id=before_id)
-    history_tokens = sum(estimate_tokens(msg["content"], channel_key=channel_key) for msg in history)
-    while history and history_tokens > history_budget:
-        removed = history.pop(0)
-        history_tokens -= estimate_tokens(removed["content"], channel_key=channel_key)
+    history = get_recent_messages(db, channel_name, before_id=before_id,
+                                  token_budget=history_budget, channel_key=channel_key)
     if history and model and provider._is_explicit_caching_model(model):
         last = history[-1]
         raw = last["content"]
@@ -474,6 +650,38 @@ def _apply_cache_breakpoint(msg, model):
     }]
 
 
+# Ephemeral user-role content the overflow safety net MAY truncate. Their
+# originals live elsewhere (tool outputs are persisted as system user turns;
+# search context and raw input-stream data are per-turn ephemeral material),
+# so clipping them in-payload never loses data. The user's own messages are
+# never on this list.
+_CLIPPABLE_USER_PREFIXES = (
+    begin("TOOL RESPONSES"),   # formatted tool results (utils.format_tool_results)
+    begin("SEARCH CONTEXT"),   # injected search context (wrap_search_context)
+    CONTEXT_OUT_HEADER,        # raw input-stream payload (input_streams.py)
+)
+
+
+def _is_clippable_message(msg):
+    """May retrim's overflow safety net truncate this message's content?
+
+    Only ephemeral material is clippable: the model's own assistant replies
+    (string content) and user-role messages whose content begins with a known
+    ephemeral fence/header (tool results, search context, input-stream data).
+    The user's own messages, transcripts, and any list-content message
+    (image/audio blocks) are never content-clipped.
+    """
+    if not isinstance(msg, dict):
+        return False
+    content = msg.get("content")
+    if msg.get("role") == "assistant":
+        return isinstance(content, str)
+    if msg.get("role") == "user":
+        return (isinstance(content, str)
+                and content.startswith(_CLIPPABLE_USER_PREFIXES))
+    return False
+
+
 def retrim_history_for_tool_round(full_messages, history_end_idx, context_limit,
                                   channel_key, model, reserve_ratio=0.07,
                                   min_reserve=10000):
@@ -482,9 +690,18 @@ def retrim_history_for_tool_round(full_messages, history_end_idx, context_limit,
 
     full_messages[0] is the system block (never trimmed).
     full_messages[1..history_end_idx] are DB-loaded history (FIFO trimmable).
-    full_messages[history_end_idx+1..] are current-turn messages (never trimmed).
+    full_messages[history_end_idx+1..] are current-turn messages.
+
+    If the payload still exceeds the target after all history is scrolled
+    out, the safety net truncates only EPHEMERAL current-turn content
+    (tool results, search context, input-stream data, assistant replies —
+    see _is_clippable_message). The user's own messages are never
+    content-truncated: if nothing clippable can bring the payload under
+    the target, PayloadCannotFitError is raised so the caller aborts the
+    turn visibly instead of shipping an oversized request or silently
+    cutting user content.
     """
-    reserve_tokens = max(min_reserve, int(context_limit * reserve_ratio))
+    reserve_tokens = context_reserve_tokens(context_limit, reserve_ratio, min_reserve)
     target = context_limit - reserve_tokens
 
     for i in range(1, history_end_idx + 1):
@@ -496,10 +713,10 @@ def retrim_history_for_tool_round(full_messages, history_end_idx, context_limit,
         total -= msg_tokens(removed, channel_key=channel_key)
         history_end_idx -= 1
 
-    # Safety net: if still over budget after history is exhausted,
-    # truncate the largest current-turn message to fit. This prevents
-    # shipping an oversized request when tool output + system block
-    # exceed the context limit and there's no history left to trim.
+    # Safety net: if still over budget after history is exhausted, truncate
+    # the largest CLIPPABLE current-turn message to fit (ephemeral content
+    # only — see _is_clippable_message). If nothing clippable remains and
+    # the payload is still oversized, raise rather than touch user content.
     if total > target and history_end_idx < 1:
         guard = 0
         while total > target and guard < 3:
@@ -507,27 +724,33 @@ def retrim_history_for_tool_round(full_messages, history_end_idx, context_limit,
             largest_idx = None
             largest_tokens = 0
             for i in range(1, len(full_messages)):
-                t = msg_tokens(full_messages[i], channel_key=channel_key)
+                msg = full_messages[i]
+                if not _is_clippable_message(msg):
+                    continue
+                t = msg_tokens(msg, channel_key=channel_key)
                 if t > largest_tokens:
                     largest_tokens = t
                     largest_idx = i
             if largest_idx is None:
                 break
-            msg = full_messages[largest_idx]
-            content = msg.get("content", "")
-            if isinstance(content, str) and len(content) > 200:
-                overflow = total - target
-                _marker = "\n[…truncated to fit context…]"
-                # Account for the marker bytes re-added each round — without
-                # the +len(_marker) slack, a small overflow trims fewer chars
-                # than the marker re-adds and the net makes no progress
-                # across its guard rounds.
-                trim_chars = int(overflow * get_bytes_per_token(channel_key)) + len(_marker) + 64
-                keep_chars = max(100, len(content) - trim_chars)
-                msg["content"] = content[:keep_chars] + _marker
-                total = sum(msg_tokens(m, channel_key=channel_key) for m in full_messages)
-            else:
+            content = full_messages[largest_idx].get("content", "")
+            if len(content) <= 200:
                 break
+            overflow = total - target
+            _marker = "\n[…truncated to fit context…]"
+            # Account for the marker bytes re-added each round — without
+            # the +len(_marker) slack, a small overflow trims fewer chars
+            # than the marker re-adds and the net makes no progress
+            # across its guard rounds.
+            trim_chars = int(overflow * get_bytes_per_token(channel_key)) + len(_marker) + 64
+            keep_chars = max(100, len(content) - trim_chars)
+            full_messages[largest_idx]["content"] = content[:keep_chars] + _marker
+            total = sum(msg_tokens(m, channel_key=channel_key) for m in full_messages)
+        if total > target:
+            print(f"🚫 [{channel_key}] Payload cannot fit under the context "
+                  f"target (~{total:,} > {target:,} tokens) even after trimming "
+                  f"all clippable messages — refusing to truncate user content.")
+            raise PayloadCannotFitError(total, target)
 
     if history_end_idx >= 1:
         _apply_cache_breakpoint(full_messages[history_end_idx], model)

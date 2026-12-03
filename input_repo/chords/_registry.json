@@ -1,0 +1,7 @@
+{
+  "name":"chords",
+  "description": "A mood engine built on the PAD model (pleasure, arousal, dominance). Three notes, always sounding.",
+  "max_recent_entries": 1,
+  "keep_in_session_history": false,
+  "interval_seconds": 60
+}

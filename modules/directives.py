@@ -13,36 +13,57 @@ import config
 import discord
 import io
 from .database import add_anchored_memory, remove_anchored_memory, update_anchored_memory, get_anchored_memory, is_social_mode, add_crontab_entry, update_crontab_entry, delete_crontab_entry, get_crontab_entry, list_crontab_entries
-from .utils import safe_send_chunked, send_image_result, build_channel_key, build_dm_key, tokens_to_bytes, estimate_tokens, HTTP_PIN
+from .utils import safe_send_chunked, build_channel_key, build_dm_key, tokens_to_bytes, estimate_tokens, tool_result_cap, decode_file_bytes, CODEC_CP1252, HTTP_PIN, local_now
 from .video_delivery import deliver_video
+from .image_delivery import deliver_image
 import json
+import math
 import os
 import random
 import subprocess
+import time
 import re
 import trafilatura
 from html import unescape as html_unescape
-from urllib.parse import unquote, parse_qs, urlsplit, quote_plus
+from urllib.parse import unquote, urlsplit, quote_plus
 from pathlib import Path
 from .companions import _COMPANION_DATAFILES_DIR
+from .prompt_sections import begin, end
 
 
 # Parse XML-style directive blocks from LLM response text.
 # Returns a list of segments in order, each being either:
 #   {"type": "text", "content": "..."}                    — normal text to send to Discord
-#   {"type": "output", "path": "...", "content": "..."}   — write content to file
+#   {"type": "writefile", "path": "...", "content": "...", "mode": "new|append|overwrite"}
+#                                                         — write content to file (<output> is a legacy alias)
+#   {"type": "readfile", "path": "...", "offset": ..., "limit": ..., "byte_offset": ...}
+#                                                         — read a text file into the model's context
 #   {"type": "runcmd", "command": "..."}                  — run a shell command
 #   {"type": "createimage", "prompt": "..."}              — generate an image
 #   {"type": "createvideo", "prompt": "..."}              — generate a video
+#   (both accept an optional source="..." attribute: a comma-separated list of
+#    local file paths and/or http(s) URLs to use as reference images)
 #   {"type": "readweb", "url": "..."}                    — fetch readable content from a URL
 #   {"type": "readimage", "source": "..."}                — load an image (URL or local path) for the model to see
 #   {"type": "websearch", "query": "..."}                 — search the web for real-time information
 #   {"type": "attachfiletochannel", "source": "..."}            — read a file/URL, post it to Discord, and attach it to the model's context
+#   {"type": "haptic", "action": "...", ...}              — control a haptic (Buttplug/Intiface) device
+#   {"type": "toolchain", "content": "..."}               — multi-step marker; keeps the tool-round loop running
+#   {"type": "hidden_comment", "content": "..."}          — silently swallowed; never printed anywhere
+#   {"type": "malformed", "tag": "...", "raw": "..."}     — opening tag could not be parsed (even leniently);
+#                                                           process_response turns it into a failed
+#                                                           "directive_error" tool result so the model retries
+#
+# Opening tags are parsed strictly first; on failure a lenient scanner recovers inner quotes,
+# missing/unquoted/single/smart-quoted values and self-closing tags (see _find_directive_open).
 #
 # Format:
-#   <output path="/path/to/file.txt">
+#   <writefile path="/path/to/file.txt" mode="new">
 #   file content here
-#   </output>
+#   </writefile>
+#
+#   <readFile path="/path/to/file.txt" offset="1" limit="500">
+#   </readFile>
 #
 #   <runcmd>
 #   echo "hello"
@@ -55,6 +76,14 @@ from .companions import _COMPANION_DATAFILES_DIR
 #   <createimage>
 #   a cat wearing a top hat in watercolor style
 #   </createimage>
+#
+#   <createimage source="/path/to/ref.png, https://host/ref.jpg">
+#   a cat wearing a top hat in watercolor style, matching the reference image(s)
+#   </createimage>
+#
+#   <createvideo seconds="5" source="/path/to/ref.png">
+#   animate this scene
+#   </createvideo>
 #
 #   <readweb>
 #   https://example.com/article
@@ -92,14 +121,218 @@ from .companions import _COMPANION_DATAFILES_DIR
 #   <react>
 #   🥰😅
 #   </react>
+#
+#   <haptic action="vibrate" intensity="50" duration="5">
+#   </haptic>
+#
+#   <haptic action="position" position="90" duration="2">
+#   </haptic>
+#
+#   <haptic action="stop">
+#   </haptic>
+#
+#   <hidden_comment>
+#   this is not visible
+#   </hidden_comment>
 
-_KNOWN_DIRECTIVES = {"output", "runcmd", "createimage", "createvideo", "readweb", "readimage", "readskill", "saveglobalanchor", "deleteglobalanchor", "manageanchor", "react", "autojournal", "permjournal", "groupchat", "task", "websearch", "attachfiletochannel"}
+_KNOWN_DIRECTIVES = {"output", "writefile", "readfile", "runcmd", "createimage", "createvideo", "readweb", "readimage", "readskill", "saveglobalanchor", "deleteglobalanchor", "manageanchor", "react", "autojournal", "permjournal", "groupchat", "task", "websearch", "attachfiletochannel", "haptic", "toolchain", "hidden_comment"}
 _DIRECTIVE_OPEN = re.compile(
-    r'<(output|runcmd|createimage|createvideo|readweb|readimage|readskill|saveglobalanchor|deleteglobalanchor|manageanchor|react|autojournal|permjournal|groupchat|task|websearch|attachfiletochannel)'
+    r'<(output|writefile|readfile|runcmd|createimage|createvideo|readweb|readimage|readskill|saveglobalanchor|deleteglobalanchor|manageanchor|react|autojournal|permjournal|groupchat|task|websearch|attachfiletochannel|haptic|toolchain|hidden_comment)'
     r'((?:\s+[A-Za-z][\w-]*\s*=\s*"[^"]*")*)\s*>',
     re.IGNORECASE,
 )
 _ATTR_RE = re.compile(r'([A-Za-z_][\w-]*)\s*=\s*"([^"]*)"')
+
+# ---------------------------------------------------------------------------
+# Lenient opening-tag recovery.
+#
+# _DIRECTIVE_OPEN is deliberately strict: every attribute must be name="value"
+# with no double quote inside the value. Models regularly emit near-misses —
+#   <websearch query="Macy's "I Want a Hippopotamus" parade">   (inner quotes)
+#   <websearch query="foo bar>                                  (missing close quote)
+#   <manageAnchor action=remove id=50>                          (no quotes)
+#   <websearch query='foo'>  /  query=“foo”                     (single / smart quotes)
+#   <websearch query="foo"/>                                    (self-closing)
+# When the strict regex fails at a known directive tag, _find_directive_open
+# falls back to _scan_lenient_open, which recovers the attributes. A value ends
+# at a quote that is FOLLOWED BY the end of the tag (`>` / `/>`) or by another
+# known attribute of that directive (` name=`), so quotes inside the value are
+# kept verbatim. If even that fails but the line still looks like an opening tag
+# with attributes, the tag is reported as MALFORMED (see _MALFORMED_KEY) so the
+# caller can tell the model instead of posting the raw tag to the channel.
+# The strict regex always runs first, so well-formed input is unaffected.
+# ---------------------------------------------------------------------------
+_DIRECTIVE_CANDIDATE = re.compile(
+    r'<(' + '|'.join(sorted(_KNOWN_DIRECTIVES, key=len, reverse=True)) + r')(?=[\s/>])',
+    re.IGNORECASE,
+)
+_MALFORMED_HINT_RE = re.compile(r'\s+[A-Za-z_][\w-]*\s*=')
+_ATTR_NAME_RE = re.compile(r'[A-Za-z_][\w-]*')
+_MALFORMED_KEY = "__malformed__"
+_DQUOTES = '"\u201c\u201d\u201e'   # " “ ” „
+_SQUOTES = "'\u2018\u2019\u201a"   # ' ‘ ’ ‚
+
+# Attribute names each directive understands (`path` is accepted by all of
+# them — it is the legacy "argument" attribute). Used both to find where a
+# quoted value ends and to render the syntax hint for a malformed tag.
+_DIRECTIVE_ATTRS = {
+    "output": ("path", "mode"),
+    "writefile": ("path", "mode"),
+    "readfile": ("path", "offset", "limit", "byte_offset", "byteoffset"),
+    "runcmd": ("timeout",),
+    "createimage": ("source", "use"),
+    "createvideo": ("source", "use", "seconds"),
+    "websearch": ("query",),
+    "manageanchor": ("action", "id"),
+    "task": ("action", "event_type", "when", "status", "id"),
+    "haptic": ("action", "intensity", "duration", "device", "feature", "position"),
+}
+
+
+def _directive_attr_names(directive_type):
+    return tuple(dict.fromkeys(_DIRECTIVE_ATTRS.get(directive_type, ()) + ("path",)))
+
+
+_TERMINATOR_CACHE = {}
+
+
+def _attr_terminator_re(directive_type):
+    # What may legally follow the end of an attribute value: the end of the tag
+    # or the start of another known attribute of this directive.
+    pat = _TERMINATOR_CACHE.get(directive_type)
+    if pat is None:
+        names = sorted(_directive_attr_names(directive_type), key=len, reverse=True)
+        alt = "|".join(re.escape(n) for n in names)
+        pat = re.compile(rf'\s*/?>|\s+(?:{alt})\s*=', re.IGNORECASE)
+        _TERMINATOR_CACHE[directive_type] = pat
+    return pat
+
+
+_KNOWN_ATTR_CACHE = {}
+
+
+def _known_attr_re(directive_type):
+    # `<tag knownattr` (with or without "=") — marks a line as an attempted
+    # attribute-bearing opening tag even when no name="value" pair parses.
+    pat = _KNOWN_ATTR_CACHE.get(directive_type)
+    if pat is None:
+        alt = "|".join(re.escape(n) for n in _directive_attr_names(directive_type))
+        pat = re.compile(rf'\s+(?:{alt})\b', re.IGNORECASE)
+        _KNOWN_ATTR_CACHE[directive_type] = pat
+    return pat
+
+
+def _scan_lenient_open(chunk, pos, directive_type):
+    # Tolerantly parse the opening tag starting at chunk[pos] == "<".
+    # Returns (attrs, end_index, self_closing) or None when unrecoverable.
+    # Requires at least one attribute: a bare "<runcmd/>" is not a directive.
+    term = _attr_terminator_re(directive_type)
+    n = len(chunk)
+    i = pos + 1 + len(directive_type)
+    attrs = {}
+    while True:
+        while i < n and chunk[i].isspace():
+            i += 1
+        if i >= n:
+            return None
+        if chunk[i] == ">":
+            return (attrs, i + 1, False) if attrs else None
+        if chunk.startswith("/>", i):
+            return (attrs, i + 2, True) if attrs else None
+        m = _ATTR_NAME_RE.match(chunk, i)
+        if not m:
+            return None
+        name = m.group(0).lower()
+        j = m.end()
+        while j < n and chunk[j].isspace():
+            j += 1
+        if j >= n or chunk[j] != "=":
+            return None
+        j += 1
+        while j < n and chunk[j].isspace():
+            j += 1
+        if j >= n:
+            return None
+        q = chunk[j]
+        if q in _DQUOTES or q in _SQUOTES:
+            vstart = j + 1
+            family = _DQUOTES if q in _DQUOTES else _SQUOTES
+            close = None
+            # Tier 1: a quote of the same family; tier 2: any quote character
+            # (covers mismatched pairs such as "foo').
+            for chars in (family, _DQUOTES + _SQUOTES):
+                for k in range(vstart, n):
+                    if chunk[k] in chars and term.match(chunk, k + 1):
+                        close = k
+                        break
+                if close is not None:
+                    break
+            if close is not None:
+                value = chunk[vstart:close]
+                i = close + 1
+            else:
+                # Missing closing quote: the value runs to the end of the tag.
+                gt = chunk.find(">", vstart)
+                if gt == -1:
+                    return None
+                value = chunk[vstart:gt].rstrip().rstrip(_DQUOTES + _SQUOTES)
+                if any(c in family for c in value):
+                    # A quote inside a value we cannot terminate — guessing
+                    # would swallow the following attributes; report instead.
+                    return None
+                i = gt
+        else:
+            # Unquoted value (id=50, query=foo bar): runs to the end of the
+            # tag or the next known attribute.
+            m2 = term.search(chunk, j)
+            if not m2:
+                return None
+            value = chunk[j:m2.start()]
+            i = m2.start()
+        attrs[name] = html_unescape(value).strip()
+
+
+def _find_directive_open(chunk, start=0):
+    # Locate the first directive opening tag in chunk. Returns
+    #   (directive_type, attrs, tag_start, tag_end, raw_open, self_closing)
+    # or None. Strict match first, then lenient recovery, then the MALFORMED
+    # marker (attrs == {_MALFORMED_KEY: raw tag}); otherwise the candidate is
+    # treated as ordinary prose and the search moves on.
+    pos = start
+    while True:
+        cand = _DIRECTIVE_CANDIDATE.search(chunk, pos)
+        if not cand:
+            return None
+        dtype = cand.group(1).lower()
+        m = _DIRECTIVE_OPEN.match(chunk, cand.start())
+        if m:
+            return dtype, _parse_directive_attrs(m.group(2)), m.start(), m.end(), m.group(0), False
+        lenient = _scan_lenient_open(chunk, cand.start(), dtype)
+        if lenient:
+            attrs, end, self_closing = lenient
+            return dtype, attrs, cand.start(), end, chunk[cand.start():end], self_closing
+        if (_MALFORMED_HINT_RE.match(chunk, cand.end())
+                or _known_attr_re(dtype).match(chunk, cand.end())):
+            gt = chunk.find(">", cand.end())
+            if gt != -1:
+                raw = chunk[cand.start():gt + 1]
+                return dtype, {_MALFORMED_KEY: raw}, cand.start(), gt + 1, raw, False
+        pos = cand.end()
+
+
+def _malformed_directive_hint(tag, raw):
+    # Error text fed back to the model for an unparseable opening tag.
+    attrs = _DIRECTIVE_ATTRS.get(tag)
+    example = f'<{tag} ' + " ".join(f'{a}="..."' for a in attrs[:2]) + ">" if attrs else f"<{tag}>"
+    raw = raw if len(raw) <= 300 else raw[:300] + "..."
+    return (
+        f"Nothing was executed: the opening tag could not be parsed.\n"
+        f"Received: {raw}\n"
+        f"Every attribute value must be wrapped in one pair of double quotes, and any literal "
+        f'double quote INSIDE a value must be written as &quot; (e.g. query="&quot;exact phrase&quot; more words"). '
+        f"Expected form: {example} — then the body (if any) and the matching </{tag}> closing tag. "
+        f"Re-issue the directive with corrected syntax."
+    )
 
 
 def _parse_directive_attrs(attr_str):
@@ -135,11 +368,33 @@ def _emit_directive_segment(segments, directive_type, directive_arg, body_lines,
     # "close tag on its own line" and "close tag at end of a content line"
     # paths so both produce identical output.
     body = "\n".join(body_lines)
-    if directive_type == "output":
+    if directive_type != "hidden_comment" and _MALFORMED_KEY in (directive_attrs or {}):
+        # Unparseable opening tag: surface it to the model as a failed tool
+        # result (see process_response) instead of posting the raw tag.
         segments.append({
-            "type": "output",
+            "type": "malformed",
+            "tag": directive_type,
+            "raw": directive_attrs[_MALFORMED_KEY],
+        })
+        return
+    if directive_type in ("output", "writefile"):
+        # <output> is the legacy name for <writefile>; both produce the same segment.
+        mode = ((directive_attrs or {}).get("mode") or "new").strip().lower()
+        segments.append({
+            "type": "writefile",
             "path": directive_arg,
             "content": body,
+            "mode": mode,
+        })
+    elif directive_type == "readfile":
+        attrs = directive_attrs or {}
+        path = directive_arg + "\n" + body if directive_arg else body
+        segments.append({
+            "type": "readfile",
+            "path": path.strip(),
+            "offset": attrs.get("offset"),
+            "limit": attrs.get("limit"),
+            "byte_offset": attrs.get("byte_offset") or attrs.get("byteoffset"),
         })
     elif directive_type == "runcmd":
         command = directive_arg + "\n" + body if directive_arg else body
@@ -147,18 +402,30 @@ def _emit_directive_segment(segments, directive_type, directive_arg, body_lines,
         segments.append({"type": "runcmd", "command": command.strip(), "timeout": timeout_raw})
     elif directive_type == "createimage":
         prompt = directive_arg + "\n" + body if directive_arg else body
-        segments.append({"type": "createimage", "prompt": prompt.strip(), "use": directive_use})
+        attrs = directive_attrs or {}
+        segments.append({
+            "type": "createimage",
+            "prompt": prompt.strip(),
+            "use": directive_use,
+            "source": attrs.get("source"),
+        })
     elif directive_type == "createvideo":
         prompt = directive_arg + "\n" + body if directive_arg else body
         attrs = directive_attrs or {}
         seconds = attrs.get("seconds")
-        segments.append({"type": "createvideo", "prompt": prompt.strip(), "use": directive_use, "seconds": seconds})
+        segments.append({
+            "type": "createvideo",
+            "prompt": prompt.strip(),
+            "use": directive_use,
+            "seconds": seconds,
+            "source": attrs.get("source"),
+        })
     elif directive_type == "readweb":
         url = directive_arg + "\n" + body if directive_arg else body
         segments.append({"type": "readweb", "url": url.strip()})
     elif directive_type == "websearch":
         attrs = directive_attrs or {}
-        query = (attrs.get("query") or directive_arg or body).strip()
+        query = " ".join((attrs.get("query") or directive_arg or body).split())
         segments.append({"type": "websearch", "query": query})
     elif directive_type == "readimage":
         source = directive_arg + "\n" + body if directive_arg else body
@@ -207,57 +474,105 @@ def _emit_directive_segment(segments, directive_type, directive_arg, body_lines,
             "id": (attrs.get("id") or "").strip(),
             "content": body.strip(),
         })
+    elif directive_type == "haptic":
+        attrs = directive_attrs or {}
+        segments.append({
+            "type": "haptic",
+            "action": (attrs.get("action") or "").strip().lower(),
+            "intensity": (attrs.get("intensity") or "").strip(),
+            "duration": (attrs.get("duration") or "").strip(),
+            "device": (attrs.get("device") or "").strip() or None,
+            "feature": (attrs.get("feature") or "").strip() or None,
+            "position": (attrs.get("position") or "").strip(),
+        })
+    elif directive_type == "toolchain":
+        segments.append({"type": "toolchain", "content": (directive_arg + "\n" + body if directive_arg else body).strip()})
+    elif directive_type == "hidden_comment":
+        segments.append({"type": "hidden_comment", "content": body})
 
 
 def parse_directives(response_text):
     segments = []
     text_buffer = []
     body_lines = []
-    current_directive = None  # (type, arg, use, attrs)
+    # (type, arg, use, attrs, raw_open) — raw_open is the verbatim opening
+    # tag (attributes intact), used by the EOF unclosed-directive fallback.
+    current_directive = None
+
+    def _consume_outside(chunk):
+        # Process a chunk of text lying outside any directive: zero or more
+        # complete single-line directives (<a ...>x</a><b ...>y</b>) plus
+        # their surrounding text. Returns (opened, body_lines) when an
+        # opener reaches the end of the chunk without a closer (its body
+        # continues on the following lines), or (None, None) when the whole
+        # chunk was consumed as text and/or complete directives. Text
+        # preceding each opener is flushed as a text segment BEFORE that
+        # directive, preserving document order. Looping on the text after a
+        # same-line closer is what lets multiple directives packed onto one
+        # line all parse instead of orphaning every second one.
+        while True:
+            # Look for an opening tag anywhere in the chunk. The directive
+            # tag names (runcmd, output, etc.) are custom enough that they
+            # won't false-positive in prose.
+            found = _find_directive_open(chunk)
+            if not found:
+                # No opener — keep the chunk as text verbatim (including
+                # blank lines, which preserve paragraph structure).
+                text_buffer.append(chunk)
+                return None, None
+            directive_type, attrs, open_start, open_end, raw_open, self_closing = found
+            # Text before the opener on this line → text segment
+            prefix = chunk[:open_start]
+            prefix_trimmed = re.sub(r'[`*]+$', '', prefix)
+            if prefix_trimmed.strip():
+                text_buffer.append(prefix_trimmed)
+            # Flush accumulated text
+            if text_buffer:
+                joined = "\n".join(text_buffer).strip()
+                if joined:
+                    segments.append({"type": "text", "content": joined})
+                text_buffer.clear()
+            directive_arg = attrs.get("path", "")
+            directive_use = attrs.get("use") or None
+            opened = (directive_type, directive_arg, directive_use, attrs, raw_open)
+            body_lines = []
+            # Handle text after the opener on the same line (supports
+            # single-line directives like <output>x</output>, including
+            # several packed back-to-back on one line).
+            suffix = chunk[open_end:]
+            suffix_trimmed = re.sub(r'^[`*]+', '', suffix)
+            if self_closing:
+                # <websearch query="x"/> — complete directive with no body.
+                _emit_directive_segment(segments, directive_type, directive_arg, [], directive_use=directive_use, directive_attrs=attrs)
+                if not suffix_trimmed.strip():
+                    return None, None
+                chunk = suffix_trimmed
+                continue
+            if not suffix_trimmed.strip():
+                # Blank rest-of-line: directive stays open, body continues
+                # on the following lines.
+                return opened, body_lines
+            closer = _find_closer(suffix_trimmed, directive_type)
+            if closer:
+                body_prefix, text_suffix = closer
+                if body_prefix.strip():
+                    body_lines.append(body_prefix)
+                _emit_directive_segment(segments, directive_type, directive_arg, body_lines, directive_use=directive_use, directive_attrs=attrs)
+                if not text_suffix.strip():
+                    return None, None
+                # More text after the closer — re-scan it for another opener
+                # instead of letting it fall through as raw text.
+                chunk = text_suffix
+                continue
+            # Opener with body content on the same line but no closer:
+            # directive stays open; the rest of the chunk is its first
+            # body line.
+            body_lines.append(suffix_trimmed)
+            return opened, body_lines
 
     for line in response_text.split("\n"):
         if current_directive is None:
-            # Not inside a directive — look for an opening tag anywhere
-            # in the line. The directive tag names (runcmd, output, etc.)
-            # are custom enough that they won't false-positive in prose.
-            match = _DIRECTIVE_OPEN.search(line)
-            if match:
-                # Text before the opener on this line → text segment
-                prefix = line[:match.start()]
-                prefix_trimmed = re.sub(r'[`*]+$', '', prefix)
-                if prefix_trimmed.strip():
-                    text_buffer.append(prefix_trimmed)
-                # Flush accumulated text
-                if text_buffer:
-                    joined = "\n".join(text_buffer).strip()
-                    if joined:
-                        segments.append({"type": "text", "content": joined})
-                    text_buffer = []
-                directive_type = match.group(1).lower()
-                attrs = _parse_directive_attrs(match.group(2))
-                directive_arg = attrs.get("path", "")
-                directive_use = attrs.get("use") or None
-                current_directive = (directive_type, directive_arg, directive_use, attrs)
-                body_lines = []
-                # Handle text after the opener on the same line (supports
-                # single-line directives like <output>x</output>).
-                suffix = line[match.end():]
-                suffix_trimmed = re.sub(r'^[`*]+', '', suffix)
-                if suffix_trimmed.strip():
-                    closer = _find_closer(suffix_trimmed, directive_type)
-                    if closer:
-                        body_prefix, text_suffix = closer
-                        if body_prefix.strip():
-                            body_lines.append(body_prefix)
-                        _emit_directive_segment(segments, directive_type, directive_arg, body_lines, directive_use=directive_use, directive_attrs=attrs)
-                        current_directive = None
-                        body_lines = []
-                        if text_suffix.strip():
-                            text_buffer.append(text_suffix)
-                    else:
-                        body_lines.append(suffix_trimmed)
-            else:
-                text_buffer.append(line)
+            current_directive, body_lines = _consume_outside(line)
         else:
             # Inside a directive — look for closing tag anywhere in the line.
             closer = _find_closer(line, current_directive[0])
@@ -265,20 +580,33 @@ def parse_directives(response_text):
                 body_prefix, text_suffix = closer
                 if body_prefix.strip():
                     body_lines.append(body_prefix)
-                directive_type, directive_arg, directive_use, directive_attrs = current_directive
+                directive_type, directive_arg, directive_use, directive_attrs, _raw_open = current_directive
                 _emit_directive_segment(segments, directive_type, directive_arg, body_lines, directive_use=directive_use, directive_attrs=directive_attrs)
                 current_directive = None
                 body_lines = []
                 if text_suffix.strip():
-                    text_buffer.append(text_suffix)
+                    current_directive, body_lines = _consume_outside(text_suffix)
             else:
                 body_lines.append(line)
 
-    # If we ended mid-directive, treat the whole thing as text (malformed)
+    # If we ended mid-directive, treat the whole thing as text (malformed).
+    # Re-emit the verbatim opening tag (attributes intact) so the fallback
+    # never silently mutates what the model actually wrote.
     if current_directive is not None:
-        directive_type, directive_arg, _directive_use, _directive_attrs = current_directive
-        raw = f"<{directive_type}>\n" + "\n".join(body_lines)
-        text_buffer.append(raw)
+        _directive_type, _directive_arg, _directive_use, _directive_attrs, raw_open = current_directive
+        if _directive_type == "hidden_comment":
+            # Never leak an unclosed hidden comment's body as visible text —
+            # the directive must leave no trace even when malformed.
+            pass
+        elif _MALFORMED_KEY in _directive_attrs:
+            # Unparseable opener that never closed: still report the broken
+            # tag to the model, and keep whatever followed it as plain text.
+            _emit_directive_segment(segments, _directive_type, _directive_arg, [], directive_use=_directive_use, directive_attrs=_directive_attrs)
+            if "\n".join(body_lines).strip():
+                text_buffer.append("\n".join(body_lines))
+        else:
+            raw = raw_open + "\n" + "\n".join(body_lines)
+            text_buffer.append(raw)
 
     # Flush remaining text
     if text_buffer:
@@ -299,24 +627,341 @@ def _parse_groupchat_turns(body):
     return turns
 
 
-def execute_output(path, content):
+def execute_writefile(path, content, mode="new"):
     # Write content to a file, creating parent directories if needed.
-    # If the file already exists, add a datestamp suffix to avoid overwriting.
+    # There is deliberately NO size limit here (the practical ceiling is the
+    # model's per-reply output limit; use mode="append" to build larger files
+    # across several tool rounds).
+    # mode:
+    #   "new"       (default) never touches an existing file — if the path is taken
+    #               the content is saved beside it with a datestamp suffix.
+    #   "append"    add to the end of the file (created if missing).
+    #   "overwrite" replace the existing file. Destructive: the tool docs tell
+    #               the model to get the user's consent first.
     # Returns (success: bool, message: str)
     try:
+        path = os.path.expanduser((path or "").strip().strip('"').strip("'"))
+        if not path:
+            return False, "Failed to write file: empty path"
+        mode = (mode or "new").strip().lower()
+        if mode not in ("new", "append", "overwrite"):
+            return False, f'Failed to write {path}: unknown mode "{mode}" (use new, append or overwrite)'
+        if os.path.isdir(path):
+            return False, f"Failed to write {path}: path is a directory"
         dirname = os.path.dirname(path)
         if dirname:
             os.makedirs(dirname, exist_ok=True)
-        if os.path.exists(path):
+        note = ""
+        verb = "Wrote"
+        open_mode = "w"
+        if mode == "append":
+            open_mode = "a"
+            verb = "Appended"
+        elif mode == "overwrite":
+            verb = "Overwrote" if os.path.exists(path) else "Wrote"
+        elif os.path.exists(path):
             from datetime import datetime
             stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
             base, ext = os.path.splitext(path)
-            path = f"{base}_{stamp}{ext}"
-        with open(path, "w", encoding="utf-8") as f:
+            candidate = f"{base}_{stamp}{ext}"
+            n = 1
+            while os.path.exists(candidate):
+                n += 1
+                candidate = f"{base}_{stamp}_{n}{ext}"
+            note = f" (existing file left untouched; original path was {path})"
+            path = candidate
+        with open(path, open_mode, encoding="utf-8") as f:
             f.write(content)
-        return True, f"Wrote {len(content)} chars to {path}"
+        nbytes = len(content.encode("utf-8"))
+        return True, f"{verb} {len(content):,} chars ({nbytes:,} bytes) {'to the end of ' if mode == 'append' else 'to '}{path}{note}"
     except Exception as e:
         return False, f"Failed to write {path}: {e}"
+
+
+# ---------------------------------------------------------------------------
+# <readFile> — read a text file (or list a directory) into the model's context.
+# Supports line paging (offset/limit, negative offset = from the end) and byte
+# paging (byte_offset, negative = from the end) for files with enormous lines.
+# Streams the file, so multi-GB files are fine; output is capped to the shared
+# tool-result cap (utils.tool_result_cap) and always says how to continue.
+# ---------------------------------------------------------------------------
+
+_READFILE_SNIFF_BYTES = 64 * 1024
+_READFILE_COUNT_MAX_BYTES = 256 * 1024 * 1024   # total line count is computed only up to this size
+_READFILE_WIDE_MAX_BYTES = 64 * 1024 * 1024     # UTF-16/32 files are decoded whole
+_READFILE_RESERVE = 1024                         # bytes of the cap kept back for header + hint
+_READFILE_LINE_CHUNK = 1 << 20
+
+
+def _readfile_sniff_codec(head, truncated):
+    # Pick a codec from the first chunk of a file. Returns "utf-8", "cp1252",
+    # "utf-16", "utf-32", or None when the file looks binary.
+    import codecs
+    if head.startswith((codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE)):
+        return "utf-32"
+    if head.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return "utf-16"
+    if b"\x00" in head:
+        return None
+    # The sniff window may end mid-character; tolerate up to 3 stray bytes.
+    for drop in range(4 if truncated else 1):
+        try:
+            head[:len(head) - drop].decode("utf-8-sig")
+            return "utf-8"
+        except UnicodeDecodeError:
+            pass
+    text, codec = decode_file_bytes(head)
+    if text is None:
+        return None
+    return "cp1252" if codec == CODEC_CP1252 else "utf-8"
+
+
+def _readfile_decode_prefix(raw, codec, at_eof):
+    # Decode a byte slice that may end mid-character. Returns (text, bytes_used).
+    if codec == "utf-8" and not at_eof:
+        for drop in range(4):
+            try:
+                n = len(raw) - drop
+                return raw[:n].decode("utf-8"), n
+            except UnicodeDecodeError:
+                continue
+    return raw.decode(codec, errors="replace"), len(raw)
+
+
+def _readfile_int(value, name):
+    if value is None or str(value).strip() == "":
+        return None, None
+    try:
+        return int(str(value).strip().replace(",", "")), None
+    except ValueError:
+        return None, f'readFile: {name} must be an integer (got "{value}")'
+
+
+def _readfile_count_lines(f, size):
+    total = 0
+    last = b""
+    f.seek(0)
+    while True:
+        block = f.read(8 * 1024 * 1024)
+        if not block:
+            break
+        total += block.count(b"\n")
+        last = block[-1:]
+    f.seek(0)
+    if size > 0 and last != b"\n":
+        total += 1
+    return total
+
+
+def _readfile_skip_lines(f, n):
+    skipped = 0
+    while skipped < n:
+        chunk = f.readline(_READFILE_LINE_CHUNK)
+        if not chunk:
+            break
+        if chunk.endswith(b"\n") or len(chunk) < _READFILE_LINE_CHUNK:
+            skipped += 1
+    return skipped
+
+
+def _readfile_clean_line(text):
+    if text.endswith("\n"):
+        text = text[:-1]
+    if text.endswith("\r"):
+        text = text[:-1]
+    return text
+
+
+def _readfile_list_dir(path, content_cap):
+    try:
+        names = sorted(os.listdir(path), key=str.lower)
+    except OSError as e:
+        return False, f"readFile: cannot list {path}: {e}"
+    lines = []
+    used = 0
+    for i, name in enumerate(names):
+        full = os.path.join(path, name)
+        try:
+            label = name + "/" if os.path.isdir(full) else f"{name} ({os.path.getsize(full):,} bytes)"
+        except OSError:
+            label = name
+        if used + len(label) + 1 > content_cap:
+            lines.append(f"... ({len(names) - i:,} more entries not shown)")
+            break
+        lines.append(label)
+        used += len(label) + 1
+    body = "\n".join(lines) if lines else "(empty directory)"
+    return True, f"[directory: {path} | {len(names):,} entries]\n{body}"
+
+
+def execute_readfile(path, offset=None, limit=None, byte_offset=None, token_budget=None, channel_key=None):
+    # Returns (success: bool, message: str). See the section comment above.
+    path = os.path.expanduser((path or "").strip().strip('"').strip("'"))
+    if not path:
+        return False, "readFile: empty path"
+    offset, err = _readfile_int(offset, "offset")
+    if err:
+        return False, err
+    limit, err = _readfile_int(limit, "limit")
+    if err:
+        return False, err
+    byte_offset, err = _readfile_int(byte_offset, "byte_offset")
+    if err:
+        return False, err
+    if limit is not None and limit < 1:
+        return False, "readFile: limit must be at least 1"
+
+    cap = tool_result_cap(token_budget, channel_key=channel_key, clamp=True)
+    if token_budget is not None and cap < 400:
+        return False, "Not enough context budget remaining to read this file."
+    content_cap = max(cap - _READFILE_RESERVE, cap // 2)
+
+    if os.path.isdir(path):
+        return _readfile_list_dir(path, content_cap)
+    if not os.path.exists(path):
+        return False, f"readFile: file not found: {path}"
+    if not os.path.isfile(path):
+        return False, f"readFile: not a regular file: {path}"
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        return False, f"readFile: cannot stat {path}: {e}"
+    if size == 0:
+        return True, f"[{path} | empty file, 0 bytes]"
+    ext = os.path.splitext(path)[1].lower()
+    if ext in _READIMAGE_MIME_BY_EXT:
+        return False, f"readFile: {path} is an image — use <readImage> to view it."
+
+    try:
+        with open(path, "rb") as f:
+            head = f.read(_READFILE_SNIFF_BYTES)
+            codec = _readfile_sniff_codec(head, truncated=size > len(head))
+            if codec is None:
+                return False, (f"readFile: {path} looks like a binary file ({size:,} bytes), not text. "
+                               f"Use <readImage> for images or <runCmd> with a converter/extractor.")
+            if codec in ("utf-16", "utf-32"):
+                return _readfile_wide(path, size, codec, offset, limit, byte_offset, content_cap)
+
+            if byte_offset is not None:
+                return _readfile_by_bytes(f, path, size, codec, byte_offset, content_cap)
+
+            total = _readfile_count_lines(f, size) if size <= _READFILE_COUNT_MAX_BYTES else None
+            start_line = offset if offset and offset > 0 else 1
+            if offset is not None and offset < 0:
+                if total is None:
+                    return False, (f"readFile: a negative offset needs the line count, but this file is too large "
+                                   f"({size:,} bytes) to count. Use byte_offset=\"-{min(60000, size)}\" to read its tail.")
+                start_line = max(1, total + offset + 1)
+            if total is not None and start_line > total:
+                return False, f"readFile: offset {start_line:,} is past the end of the file ({total:,} lines)."
+
+            f.seek(0)
+            _readfile_skip_lines(f, start_line - 1)
+
+            lines = []
+            used = 0
+            partial_end = None
+            while True:
+                if limit is not None and len(lines) >= limit:
+                    break
+                remaining = content_cap - used
+                if remaining <= 0:
+                    break
+                pos = f.tell()
+                chunk = f.readline(remaining + 1)
+                if not chunk:
+                    break
+                if len(chunk) > remaining:
+                    if lines:
+                        f.seek(pos)
+                        break
+                    # A single line bigger than the whole cap: return its first slice.
+                    text, nbytes = _readfile_decode_prefix(chunk[:remaining], codec, at_eof=False)
+                    lines.append(text)
+                    partial_end = pos + nbytes
+                    break
+                used += len(chunk)
+                lines.append(_readfile_clean_line(chunk.decode(codec, errors="replace")))
+            next_pos = partial_end if partial_end is not None else f.tell()
+    except Exception as e:
+        return False, f"readFile: failed to read {path}: {e}"
+
+    if not lines:
+        return True, f"[{path} | {size:,} bytes | no content at line {start_line:,} (end of file)]"
+    if start_line == 1 and codec == "utf-8" and lines[0].startswith("\ufeff"):
+        lines[0] = lines[0][1:]
+    end_line = start_line + len(lines) - 1
+    span = f"lines {start_line:,}-{end_line:,}" + (f" of {total:,}" if total is not None else "")
+    header = f"[{path} | {size:,} bytes | {span}" + ("" if total is not None else " | total line count not computed (large file)") + "]"
+    more = next_pos < size
+    if partial_end is not None:
+        hint = (f"(Line {end_line:,} is longer than the {content_cap:,}-byte read cap and was cut. "
+                f"Continue with byte_offset=\"{partial_end}\".)")
+    elif more:
+        hint = f"(More follows. Continue with offset=\"{end_line + 1}\".)"
+    else:
+        hint = "(End of file.)"
+    return True, header + "\n" + "\n".join(lines) + "\n" + hint
+
+
+def _readfile_by_bytes(f, path, size, codec, byte_offset, content_cap):
+    start = size + byte_offset if byte_offset < 0 else byte_offset
+    start = max(0, min(start, size))
+    if start >= size:
+        return True, f"[{path} | {size:,} bytes | byte_offset {start:,} is at/after the end of the file]"
+    f.seek(start)
+    if codec == "utf-8" and start > 0:
+        # Don't start in the middle of a multi-byte character.
+        while True:
+            b = f.read(1)
+            if not b:
+                break
+            if (b[0] & 0xC0) != 0x80:
+                f.seek(-1, 1)
+                break
+        start = f.tell()
+    raw = f.read(content_cap + 4)
+    at_eof = start + len(raw) >= size and len(raw) <= content_cap
+    raw = raw[:content_cap] if len(raw) > content_cap else raw
+    text, used = _readfile_decode_prefix(raw, codec, at_eof=at_eof)
+    end = start + used
+    header = f"[{path} | {size:,} bytes | bytes {start:,}-{end:,}]"
+    hint = f"(More follows. Continue with byte_offset=\"{end}\".)" if end < size else "(End of file.)"
+    return True, header + "\n" + text + "\n" + hint
+
+
+def _readfile_wide(path, size, codec, offset, limit, byte_offset, content_cap):
+    if byte_offset is not None:
+        return False, f"readFile: byte_offset is not supported for {codec.upper()} files; use offset/limit."
+    if size > _READFILE_WIDE_MAX_BYTES:
+        return False, f"readFile: {codec.upper()} file too large to decode ({size:,} bytes; max {_READFILE_WIDE_MAX_BYTES:,})."
+    with open(path, "rb") as f:
+        text = f.read().decode(codec, errors="replace")
+    all_lines = [_readfile_clean_line(ln) for ln in text.split("\n")]
+    if all_lines and all_lines[-1] == "":
+        all_lines.pop()
+    total = len(all_lines)
+    start_line = offset if offset and offset > 0 else 1
+    if offset is not None and offset < 0:
+        start_line = max(1, total + offset + 1)
+    if start_line > total:
+        return False, f"readFile: offset {start_line:,} is past the end of the file ({total:,} lines)."
+    out = []
+    used = 0
+    for ln in all_lines[start_line - 1:]:
+        if limit is not None and len(out) >= limit:
+            break
+        cost = len(ln.encode("utf-8")) + 1
+        if used + cost > content_cap:
+            if not out:
+                out.append(ln.encode("utf-8")[:content_cap].decode("utf-8", errors="ignore"))
+            break
+        out.append(ln)
+        used += cost
+    end_line = start_line + len(out) - 1
+    header = f"[{path} | {size:,} bytes | {codec.upper()} | lines {start_line:,}-{end_line:,} of {total:,}]"
+    hint = f"(More follows. Continue with offset=\"{end_line + 1}\".)" if end_line < total else "(End of file.)"
+    return True, header + "\n" + "\n".join(out) + "\n" + hint
 
 
 def execute_runcmd(command, timeout=180):
@@ -938,6 +1583,127 @@ async def execute_readimage(source):
 
 
 # ---------------------------------------------------------------------------
+# <createimage>/<createvideo> source="..." — reference image resolution.
+# The optional source attribute is a comma-separated list of local file
+# paths and/or http(s) URLs (multiple files supported) that are resolved to
+# base64 data URIs usable as reference-image inputs by image and video
+# models. Video files are not supported as source (neither provider API
+# accepts local video files).
+# ---------------------------------------------------------------------------
+
+_CREATE_SOURCE_MAX_REFS = 8         # cap on reference images per directive
+_CREATE_SOURCE_MAX_BYTES = 10 * 1024 * 1024  # 10 MB cap per reference image
+
+
+async def _resolve_reference_images(source_attr):
+    # Resolve a source="..." attribute into base64 data URIs.
+    # Returns (data_uris, errors): data_uris is the list of resolved data
+    # URIs (local files are inlined; URLs are downloaded and inlined so the
+    # result works on every provider) and errors is a list of per-entry
+    # failure messages (empty when everything resolved).
+    from .attachments import url_to_data_uri
+
+    entries = [e.strip().strip('"').strip("'").strip()
+               for e in (source_attr or "").split(",")]
+    entries = [e for e in entries if e]
+    errors = []
+    if len(entries) > _CREATE_SOURCE_MAX_REFS:
+        errors.append(
+            f"too many source images ({len(entries)}, max {_CREATE_SOURCE_MAX_REFS}) "
+            f"— only the first {_CREATE_SOURCE_MAX_REFS} were used"
+        )
+        entries = entries[:_CREATE_SOURCE_MAX_REFS]
+
+    data_uris = []
+    for entry in entries:
+        if entry.lower().startswith(("http://", "https://")):
+            data_uri = await url_to_data_uri(entry)
+            if data_uri:
+                data_uris.append(data_uri)
+            else:
+                errors.append(f"could not download reference image: {entry}")
+            continue
+        # Local file path
+        path = entry
+        if not os.path.isfile(path):
+            errors.append(f"source file not found: {path}")
+            continue
+        ext = os.path.splitext(path)[1].lower()
+        mime = _READIMAGE_MIME_BY_EXT.get(ext)
+        if not mime:
+            errors.append(
+                f"unsupported reference image type '{ext or '(no extension)'}': {path} "
+                f"(supported: .png, .jpg, .jpeg, .gif, .webp; video files are "
+                f"not supported as source)"
+            )
+            continue
+        try:
+            size = os.path.getsize(path)
+        except OSError as e:
+            errors.append(f"cannot stat {path}: {e}")
+            continue
+        if size > _CREATE_SOURCE_MAX_BYTES:
+            mb = size / (1024 * 1024)
+            errors.append(f"reference image too large ({mb:.1f} MB, max 10 MB): {path}")
+            continue
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except Exception as e:
+            errors.append(f"failed to read {path}: {e}")
+            continue
+        b64 = base64.b64encode(raw).decode("ascii")
+        data_uris.append(f"data:{mime};base64,{b64}")
+    return data_uris, errors
+
+
+def _merge_reference_images(src_refs, use_refs, channel_name):
+    # Combine explicitly-resolved source data URIs with the channel's
+    # user-attached reference images. Precedence/merge semantics:
+    #   source only               → source URIs
+    #   use="reference" only      → None (the handler falls back to the
+    #                                channel's user-attached images)
+    #   both                      → channel attachments + source URIs merged
+    #   neither                   → [] (explicitly no references)
+    if not src_refs:
+        return None if use_refs else []
+    if not use_refs:
+        return src_refs
+    from . import state as _state
+    channel_refs = _state._reference_images_by_channel.get(channel_name) or []
+    return list(channel_refs) + src_refs
+
+
+async def _prepare_source_reference_images(source_attr, prompt, result_type, _send):
+    # Shared by the createimage/createvideo branches: resolve the optional
+    # source="..." attribute, report per-entry failures to console + chat,
+    # and decide whether generation should proceed.
+    # Returns (data_uris, failure_result):
+    #   data_uris      — resolved reference data URIs (empty list when the
+    #                    attribute is absent or nothing resolved)
+    #   failure_result — a tool-result dict when NOTHING could be resolved
+    #                    (caller aborts the generation and feeds the error
+    #                    back to the model so it can self-correct), or None
+    #                    when generation should proceed.
+    if not source_attr:
+        return [], None
+    data_uris, errors = await _resolve_reference_images(source_attr)
+    if errors:
+        joined = "; ".join(errors)
+        print(f"⚠️ {result_type} source: {joined}")
+        await _send(f"*⚠️ {result_type} source: {joined}*")
+    if not data_uris:
+        return [], {
+            "type": result_type,
+            "prompt": prompt,
+            "path": None,
+            "success": False,
+            "error": "no source images could be loaded: " + "; ".join(errors),
+        }
+    return data_uris, None
+
+
+# ---------------------------------------------------------------------------
 # <attachFileToChannel> — read a file (local path or URL), post it to Discord, and
 # attach its contents to the model's context. Supports images (embedded as
 # visual content), text files (fed as text), and arbitrary binary files
@@ -960,7 +1726,7 @@ _ATTACHFILE_TEXT_MIME_PREFIXES = (
     "text/", "application/json", "application/xml", "application/javascript",
     "application/x-yaml", "application/yaml", "application/x-sh",
 )
-_ATTACHFILE_TEXT_PREVIEW_MAX_CHARS = 20000
+_ATTACHFILE_TEXT_PREVIEW_MAX_CHARS = 20000  # legacy fallback only; the live cap comes from utils.tool_result_cap (see _attachfile_preview_cap)
 # content-type -> extension fallback for URL downloads with no path filename
 _ATTACHFILE_EXT_BY_MIME = {
     "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif",
@@ -1007,7 +1773,15 @@ def _attachfile_mime_for_image(ext, mime):
     return "image/png"
 
 
-async def execute_attachfiletochannel(source):
+def _attachfile_preview_cap(token_budget, channel_key):
+    # Text preview cap for attached files: the shared tool-result cap (never
+    # below the legacy 20,000 chars) so big text files aren't clipped to a
+    # token-sized sliver.
+    return max(_ATTACHFILE_TEXT_PREVIEW_MAX_CHARS,
+               tool_result_cap(token_budget, channel_key=channel_key, clamp=True))
+
+
+async def execute_attachfiletochannel(source, token_budget=None, channel_key=None):
     # Resolve a <attachFileToChannel> source (URL or local file path) to a dict
     # describing the file to post to Discord and feed to the model.
     # Returns (success, result) where on success result is:
@@ -1069,8 +1843,9 @@ async def execute_attachfiletochannel(source):
             result["image_url"] = f"data:{img_mime};base64,{b64}"
         elif kind == "text":
             text = raw.decode("utf-8", errors="replace")
-            if len(text) > _ATTACHFILE_TEXT_PREVIEW_MAX_CHARS:
-                text = text[:_ATTACHFILE_TEXT_PREVIEW_MAX_CHARS] + (
+            _preview_cap = _attachfile_preview_cap(token_budget, channel_key)
+            if len(text) > _preview_cap:
+                text = text[:_preview_cap] + (
                     "\n\n... (text content truncated for context preview; "
                     "the full file was still posted to Discord)"
                 )
@@ -1109,8 +1884,9 @@ async def execute_attachfiletochannel(source):
         result["image_url"] = f"data:{mime};base64,{b64}"
     elif kind == "text":
         text = raw.decode("utf-8", errors="replace")
-        if len(text) > _ATTACHFILE_TEXT_PREVIEW_MAX_CHARS:
-            text = text[:_ATTACHFILE_TEXT_PREVIEW_MAX_CHARS] + (
+        _preview_cap = _attachfile_preview_cap(token_budget, channel_key)
+        if len(text) > _preview_cap:
+            text = text[:_preview_cap] + (
                 "\n\n... (text content truncated for context preview; "
                 "the full file was still posted to Discord)"
             )
@@ -1186,8 +1962,7 @@ async def execute_autojournal(channel, user_message, journal_content, active_com
     import re
     import tempfile
     import shutil
-    from datetime import datetime, timezone, timedelta
-    from pathlib import Path
+    from datetime import datetime
     import config
     from .database import get_channel_companion, get_db, get_channel_setting, set_channel_setting
 
@@ -1237,8 +2012,8 @@ async def execute_autojournal(channel, user_message, journal_content, active_com
             search_reference_dir.mkdir(parents=True, exist_ok=True)
             long_term_path = search_reference_dir / "kb_auto_long_term_journal.md"
 
-        # 3. Format current date & time (respecting configured offset)
-        now = datetime.now(timezone.utc) + timedelta(hours=getattr(config, "TIMEZONE_OFFSET", 0))
+        # 3. Format current date & time (bot-local clock)
+        now = local_now()
         now_str = now.strftime("%Y-%m-%d-%H-%M-%S")
 
         # 3a. Resolve per-companion DB for channel_settings reads/writes.
@@ -1533,7 +2308,7 @@ async def execute_autojournal(channel, user_message, journal_content, active_com
 # sent wrong and rephrase.
 #
 # action=list returns the formatted task list back to the model as a tool
-# response (via the readskill_results channel) so it can look up ids or
+# response (via the "readskill" tool_results channel) so it can look up ids or
 # check whether a task exists before create/edit/remove.
 # ============================================
 
@@ -1579,7 +2354,6 @@ async def _handle_task_directive(seg, channel, db, channel_name, active_companio
     def _err(msg):
         print(f"⚠️ [task] {msg}")
         try:
-            import asyncio as _aio
             asyncio.ensure_future(_send(f"*⚠️ {msg}*"))
         except Exception:
             pass
@@ -1710,7 +2484,7 @@ async def _handle_task_directive(seg, channel, db, channel_name, active_companio
         return
 
     if action == "list":
-        # Returns a readskill_results-style payload so the caller can feed
+        # Returns a "readskill"-type tool-results payload so the caller can feed
         # the formatted task list back to the model as a tool response.
         # Other actions fall through and return None.
         if db is None:
@@ -1741,10 +2515,7 @@ async def _handle_task_directive(seg, channel, db, channel_name, active_companio
             from .commands import _compute_next_fire, _describe_cron
         except Exception:
             _compute_next_fire = _describe_cron = None
-        from datetime import datetime, timezone, timedelta
-        now_local = (datetime.now(tz=timezone.utc)
-                     + timedelta(hours=getattr(config, "TIMEZONE_OFFSET", 0))
-                     ).replace(tzinfo=None)
+        now_local = local_now().replace(tzinfo=None)
         _PROMPT_DISPLAY_CAP = 300
         lines = ["Scheduled Tasks:\n"]
         for row in rows:
@@ -1771,20 +2542,209 @@ async def _handle_task_directive(seg, channel, db, channel_name, active_companio
         }
 
 
-async def process_response(response_text, channel, image_handler=None, video_handler=None, token_budget=None, db=None, user_message=None, consecutive_reacts=0, suppress_reacts=False, active_companion=None, send_func=None, channel_name=None, anchor_review_ctx=None, block_runcmd=False):
+async def _finalize_haptic_status(status_message, success, message):
+    # Edit the haptic directive's status message to its final state: the
+    # full tool result on success, the error on failure. Soft-fail — a
+    # Discord edit problem must never break a haptic round (the result
+    # still returns to the model via tool_results).
+    if status_message is None:
+        return
+    icon = "✅" if success else "⚠️"
+    text = message if len(message) <= 1800 else message[:1800] + "... (truncated)"
+    # Single-asterisk italics don't span newlines in Discord — multi-line
+    # results (e.g. the action="list" roster) get a bold header instead.
+    if "\n" in text:
+        content = f"**{icon} Haptics:**\n{text}"
+    else:
+        content = f"*{icon} Haptics: {text}*"
+    try:
+        await status_message.edit(content=content)
+    except Exception as e:
+        print(f"⚠️ haptic status finalize failed: {e}")
+
+
+async def _haptic_countdown(status_message, action, est_seconds, done_event):
+    # Live countdown for a synchronous haptic command: edit the status
+    # message roughly once per second to show the estimated seconds
+    # remaining, HOLDING AT 1 (never 0) until the caller signals done —
+    # the estimate (the command's duration) excludes connect/command
+    # overhead, so the hold-at-1 absorbs it and the message never claims
+    # completion early. Ticks are event-driven (done_event with a 1s
+    # timeout) so the loop exits immediately when the haptics call
+    # completes — no cancel race with an in-flight edit. Remaining is
+    # recomputed from a monotonic deadline each tick so a delayed edit
+    # still shows the correct value, and the edit cadence (API round-trip
+    # + 1s) stays under Discord's 5-edits-per-5s rate limit. Soft-fail
+    # edits: a Discord hiccup must never break the haptic wait itself.
+    deadline = time.monotonic() + est_seconds
+    while True:
+        remaining = max(1, math.ceil(deadline - time.monotonic()))
+        try:
+            await status_message.edit(
+                content=f"*💠 Haptics: {action} — ~{remaining}s remaining...*")
+        except Exception as e:
+            print(f"⚠️ haptic countdown edit failed: {e}")
+        try:
+            await asyncio.wait_for(done_event.wait(), timeout=1.0)
+            return  # command finished — the caller finalizes the message
+        except asyncio.TimeoutError:
+            pass  # one second elapsed — tick again
+
+
+async def execute_haptic(seg, block_runcmd=False, status_message=None, db=None, channel_name=None):
+    # Execute a parsed <haptic> directive segment via the HapticsManager
+    # (modules/haptics.py). Returns (success: bool, message: str) and never
+    # raises — a haptic failure must never break a directive round.
+    #
+    # db/channel_name: the caller's channel context (process_response scope)
+    # used to resolve the per-channel haptics_enabled setting. Either may be
+    # None (no channel context); the resolver then falls back to the global
+    # HAPTIC_ENABLED config default (haptics.enabled_for).
+    #
+    # GATING DESIGN — parse-always / execute-when-enabled:
+    # The parser recognizes <haptic> blocks unconditionally so a directive
+    # replayed from earlier-in-session context (e.g. the feature was used,
+    # then disabled, and the old call still sits in chat history or
+    # journals) is intercepted here instead of leaking raw XML into chat.
+    # This executor is the enforcement point:
+    #   - haptics disabled in this channel -> refused, with a tool_result
+    #     the model sees so it can tell the user and self-correct.
+    #   - block_runcmd (autonomous idle/dream/note contexts) -> refused,
+    #     matching the run_cmd precedent: no unattended hardware control.
+    # The prompt-side hide (llm_prompt_builder.py) is defense-in-depth.
+    #
+    # status_message: the Discord message the directive branch posted
+    # ("💠 Haptics: <action>..."). When provided, vibrate/position turn it
+    # into a live countdown while the command runs, and every outcome is
+    # edited into it when the call completes. May be None (send failed) —
+    # all message updates are skipped; the haptic call itself is unaffected.
+    async def _finalize(success, message):
+        await _finalize_haptic_status(status_message, success, message)
+        return success, message
+
+    from . import haptics as _haptics
+    if not _haptics.enabled_for(db, channel_name):
+        return await _finalize(False, "Haptic control is currently disabled in this channel. "
+                                      "Tell the user they can enable it with !haptics "
+                                      "(or disable it with !noHaptics).")
+    if block_runcmd:
+        return await _finalize(False, "The haptic tool is not available in autonomous contexts (idle/dream).")
+    manager = _haptics.get_manager()
+
+    action = seg.get("action") or ""
+    if action not in ("vibrate", "position", "stop", "list"):
+        return await _finalize(False, f"Unknown haptic action {action!r} — use action=\"vibrate\", "
+                                      'action="position", action="stop", or action="list".')
+    if action == "list":
+        # Discovery: the connected-device roster (names + indices) so the
+        # model can target a specific device without guessing. Mirrors the
+        # <task action="list"> precedent.
+        ok, msg = await manager.device_list()
+        return await _finalize(ok, msg)
+    if action == "stop":
+        # device/feature attrs optional: one motor, one device, or everything
+        ok, msg = await manager.stop(seg.get("device"), seg.get("feature"))
+        return await _finalize(ok, msg)
+
+    # vibrate/position run SYNCHRONOUSLY (wait=True): the manager holds the
+    # call open until the command's full lifecycle completes — command
+    # sent, duration elapsed, auto-stop delivered — so successive
+    # <haptic> calls in one reply serialize instead of clobbering each
+    # other. While the command runs, a countdown ticker edits the status
+    # message with the estimated seconds remaining (the clamped duration),
+    # holding at 1 until the call really completes.
+    duration = seg.get("duration") or "5"
+    est = manager.preview_duration(duration)
+    ticker = None
+    done_event = asyncio.Event()
+    if est is not None and status_message is not None:
+        ticker = asyncio.create_task(
+            _haptic_countdown(status_message, action, est, done_event))
+    ok, msg = False, "Haptic call did not complete."
+    try:
+        if action == "position":
+            # position is the canonical attribute; intensity is accepted as
+            # an alias. Defaults per tools/haptics.md when attributes are
+            # omitted.
+            position = seg.get("position") or seg.get("intensity") or "50"
+            ok, msg = await manager.position(position, duration, seg.get("device"),
+                                             seg.get("feature"), wait=True)
+        else:
+            # vibrate — defaults per tools/haptics.md when attributes are
+            # omitted
+            intensity = seg.get("intensity") or "50"
+            ok, msg = await manager.vibrate(intensity, duration, seg.get("device"),
+                                            seg.get("feature"), wait=True)
+    except Exception as e:
+        # The manager's API boundary is never supposed to raise; if it ever
+        # does, keep the directive round alive and surface the error.
+        ok, msg = False, f"Haptic execution error: {e}"
+    finally:
+        if ticker is not None:
+            done_event.set()
+            try:
+                await ticker
+            except asyncio.CancelledError:
+                pass
+        await _finalize_haptic_status(status_message, ok, msg)
+    return ok, msg
+
+
+async def process_response(response_text, channel, image_handler=None, video_handler=None, token_budget=None, db=None, user_message=None, consecutive_reacts=0, suppress_reacts=False, active_companion=None, send_func=None, channel_name=None, anchor_review_ctx=None, block_runcmd=False, delivered_videos=None, send_text_inline=True, execute_tools=True):
     # Parse directives from the response, execute them, and return:
-    #   (display_text, runcmd_results, readweb_results, readimage_results, had_react, react_was_posted)
-    # display_text: remaining text to send to Discord
-    # runcmd_results: list of {"command": ..., "success": bool, "output": ...} dicts
+    #   (display_text, tool_results, had_react, react_was_posted, had_journal_write,
+    #    inline_display_text)
+    # display_text: remaining text to send to Discord (NOT yet posted). With
+    #   send_text_inline=True (the default), text segments are posted to the
+    #   channel as they are encountered — BEFORE each directive's status
+    #   message / tool execution — so conversational text appears in true
+    #   document order (e.g. the sentence introducing an image lands before
+    #   "🎨 Generating image..." and the image itself). In that mode
+    #   display_text is non-empty only when the response contained no
+    #   directives at all (pure-text reply), and callers' existing
+    #   "if display_text: send" logic becomes a safe no-op for directive
+    #   replies.
+    # send_text_inline: when True, flush buffered text before each directive
+    #   executes and post trailing text after the last one. The live-voice
+    #   path passes False — it posts text with a 🎙️ prefix and speaks it via
+    #   TTS BEFORE this function is called (tools execute only after the
+    #   spoken audio has started, per the voice tool delay), so inline
+    #   posting would double-post text and break the transcript format.
+    # inline_display_text: text already posted to the channel during this
+    #   call ("\n\n"-joined; empty when nothing was flushed or when
+    #   send_text_inline=False). TTS callers use it so spoken output still
+    #   covers flushed text.
+    # execute_tools: when False, ALL directive segments are parsed but skipped
+    #   (never executed, no status messages, no tool_results) and only the text
+    #   is returned in display_text for the caller to post. Used for the final
+    #   "tool-round limit reached, please summarize" call, where the model must
+    #   only talk — executing tools there would run side effects whose results
+    #   nobody records. Default True keeps every other caller unchanged.
     # send_func: optional async callable(channel, content, **kwargs) to use instead of
     #   channel.send() — e.g. safe_send with a timeout guard when the gateway
     #   may be disconnected.
-    # readweb_results: list of {"url": ..., "success": bool, "output": ...} dicts
-    # readimage_results: list of {"source": ..., "success": bool, "image_url": ..., "error": ...} dicts
-    #   — image_url is a real URL or a data: URI and is None on failure; error is None on success.
-    # websearch_results: list of {"query": ..., "success": bool, "output": ...} dicts
-    # readskill_results: list of {"path": ..., "success": bool, "output": ...} dicts
-    #   — output is the full skill file contents on success, or an error message on failure.
+    # tool_results: unified list of tool-execution result dicts, each carrying a
+    #   "type" discriminator plus type-specific fields:
+    #   {"type": "runcmd", "command": ..., "success": bool, "output": ...}
+    #   {"type": "readfile", "path": ..., "success": bool, "output": ...}
+    #   {"type": "readweb", "url": ..., "success": bool, "output": ...}
+    #   {"type": "websearch", "query": ..., "success": bool, "output": ...}
+    #   {"type": "readimage", "source": ..., "success": bool, "image_url": ..., "error": ...}
+    #     — image_url is a real URL or a data: URI and is None on failure; error is None on success.
+    #   {"type": "readskill", "path": ..., "success": bool, "output": ...}
+    #     — output is the full skill file contents on success, or an error message on failure.
+    #     (attachfiletochannel and task list results also travel as "readskill".)
+    #   {"type": "video", "prompt": ..., "path": ..., "success": bool, "error": ...}
+    #     — path is the local file path and is None on failure; success means a
+    #     local copy exists (even if the Discord upload failed).
+    #   {"type": "toolchain", "success": True, "note": ...}
+    #     — inert multi-step marker; keeps the tool-round loop going (see
+    #     utils.should_skip_summary_round).
+    #   {"type": "image", "prompt": ..., "path": ..., "success": bool, "error": ...}
+    #     — same semantics as "video": path is the local file path (saved to the
+    #     image output directory, retained for IMAGE_RETENTION_DAYS) and is None
+    #     on failure; success means a local copy exists (even if the Discord
+    #     post failed).
     # had_react: True if the response contained a <react> directive (even if skipped)
     # Directive results are also reported back to the channel as status messages.
     # image_handler is an async function(prompt) that returns an image result dict.
@@ -1798,17 +2758,13 @@ async def process_response(response_text, channel, image_handler=None, video_han
     #   ordering (main assistant turn, then the review turns). Pass None on tool
     #   follow-up rounds and the review's own inner process_response call to
     #   suppress the flag and prevent recursion.
-    # Returns a 9-tuple: (display_text, runcmd_results, readweb_results,
-    #   readimage_results, websearch_results, readskill_results, had_react,
-    #   react_was_posted, had_journal_write).
+    # Returns a 6-tuple: (display_text, tool_results, had_react,
+    #   react_was_posted, had_journal_write, inline_display_text).
     had_journal_write = False
     segments = parse_directives(response_text)
     text_parts = []
-    runcmd_results = []
-    readweb_results = []
-    readimage_results = []
-    websearch_results = []
-    readskill_results = []
+    inline_text_parts = []
+    tool_results = []
     had_react = False
     react_was_posted = False
 
@@ -1817,15 +2773,95 @@ async def process_response(response_text, channel, image_handler=None, video_han
             return await send_func(channel, content, **kwargs)
         return await channel.send(content, **kwargs)
 
+    async def _flush_pending_text():
+        # send_text_inline mode: post any buffered text now, ahead of the
+        # next directive's status message / tool execution, preserving
+        # document order. Flushed text is recorded in inline_text_parts
+        # (returned to the caller for TTS) and never returned in
+        # display_text, so callers can't double-send it. Soft-fail: a
+        # Discord send problem prints a warning but must not abort
+        # directive processing (mirrors how safe_send drops timed-out
+        # sends without raising).
+        if not text_parts:
+            return
+        joined = "\n\n".join(text_parts)
+        text_parts.clear()
+        if not joined.strip():
+            return
+        inline_text_parts.append(joined)
+        try:
+            await safe_send_chunked(channel, joined)
+        except Exception as e:
+            print(f"⚠️ Failed to post response text inline: {e}")
+
+    _ignored_directives = 0
     for seg in segments:
         if seg["type"] == "text":
             text_parts.append(seg["content"])
+            continue
 
-        elif seg["type"] == "output":
-            success, msg = execute_output(seg["path"], seg["content"])
+        if seg["type"] == "hidden_comment":
+            # Silent by design: no console print, no channel message, no tool
+            # result, and no "ignored directives" count — the tag and its body
+            # leave no trace. Checked before execute_tools so the comment is
+            # swallowed even on tool-chain follow-up rounds, and before the
+            # inline-text flush so it never triggers a premature text post.
+            continue
+
+        if not execute_tools:
+            # Skipped BEFORE the inline text flush so all text stays buffered and
+            # comes back in display_text, which callers post themselves.
+            _ignored_directives += 1
+            continue
+
+        # Directive segment: flush pending text first so it is posted
+        # BEFORE this directive's status message / tool execution.
+        if send_text_inline:
+            await _flush_pending_text()
+
+        if seg["type"] == "writefile":
+            success, msg = execute_writefile(seg["path"], seg["content"], mode=seg.get("mode") or "new")
             icon = "📄" if success else "⚠️"
-            print(f"{icon} output directive: {msg}")
+            print(f"{icon} writefile directive: {msg}")
             await _send(f"*{icon} {msg}*")
+
+        elif seg["type"] == "readfile":
+            # Same exposure as runcmd (arbitrary host files), so it follows the
+            # same gates: sandboxed under !socialMode and in autonomous contexts.
+            if channel_name and is_social_mode(channel_name):
+                print(f"🔒 readfile directive blocked: !socialMode is active in `{channel_name}`")
+                await _send(
+                    "*🔒 Sorry — the `readFile` directive is currently sandboxed while "
+                    "`!socialMode` is active in this channel.*"
+                )
+                continue
+            if block_runcmd:
+                print("🔒 readfile directive blocked: autonomous context (block_runcmd=True)")
+                await _send(
+                    "*🔒 The `readFile` directive is not available in autonomous "
+                    "contexts (idle/dream/anchor review).*"
+                )
+                continue
+            rf_path = seg["path"]
+            print(f"📄 readfile directive: {rf_path[:200]}")
+            _rf_extra = "".join(
+                f" {k}={seg.get(k)}" for k in ("offset", "limit", "byte_offset") if seg.get(k)
+            )
+            await _send(f"*📄 Reading {rf_path[:300]}{_rf_extra}...*")
+            success, msg = execute_readfile(
+                rf_path, offset=seg.get("offset"), limit=seg.get("limit"),
+                byte_offset=seg.get("byte_offset"),
+                token_budget=token_budget, channel_key=channel_name,
+            )
+            icon = "✅" if success else "⚠️"
+            print(f"{icon} readfile result: {msg[:200]}")
+            if not success:
+                await _send(f"*⚠️ {msg[:500]}*")
+            tool_results.append({"type": "readfile",
+                "path": rf_path,
+                "success": success,
+                "output": msg,
+            })
 
         elif seg["type"] == "runcmd":
             if channel_name and is_social_mode(channel_name):
@@ -1888,7 +2924,7 @@ async def process_response(response_text, channel, image_handler=None, video_han
             if config.DISPLAY_CMD_OUTPUT:
                 display = msg if len(msg) <= 1500 else msg[:1500] + "... (truncated)"
                 await _send(f"*{icon} `{seg['command'][:100]}`*\n```\n{display}\n```")
-            runcmd_results.append({
+            tool_results.append({"type": "runcmd",
                 "command": seg["command"],
                 "success": success,
                 "output": msg,
@@ -1901,11 +2937,36 @@ async def process_response(response_text, channel, image_handler=None, video_han
                 continue
             prompt = seg["prompt"]
             use_refs = seg.get("use") == "reference"
-            ref_label = " with references" if use_refs else ""
-            print(f"🎨 createimage directive{ref_label}: {prompt[:100]}")
+            src_refs, src_failure = await _prepare_source_reference_images(
+                seg.get("source"), prompt, "image", _send,
+            )
+            if src_failure:
+                tool_results.append(src_failure)
+                continue
+            ref_label = " with references" if (use_refs or src_refs) else ""
+            src_note = f" (incl. {len(src_refs)} source image(s))" if src_refs else ""
+            print(f"🎨 createimage directive{ref_label}{src_note}: {prompt[:100]}")
             await _send(f"*🎨 Generating image{ref_label}...*")
-            result = await image_handler(prompt, reference_images=None if use_refs else [])
-            await send_image_result(channel, result, send_func=_send)
+            reference_images = _merge_reference_images(src_refs, use_refs, channel_name)
+            result = await image_handler(prompt, reference_images=reference_images)
+            local_path = await deliver_image(channel, result, prompt_slug=prompt, send_func=_send)
+            # success = a local copy exists on disk (even if the Discord
+            # post failed — the file is still usable for chaining).
+            error_text = None
+            if local_path is None:
+                if result is None:
+                    error_text = "no response from image model"
+                elif result.get("type") == "error":
+                    error_text = result.get("text", "image generation failed")
+                else:
+                    error_text = "generation, retrieval, or local save failed"
+            tool_results.append({
+                "type": "image",
+                "prompt": prompt,
+                "path": str(local_path) if local_path else None,
+                "success": local_path is not None,
+                "error": error_text,
+            })
 
         elif seg["type"] == "createvideo":
             if video_handler is None:
@@ -1915,17 +2976,52 @@ async def process_response(response_text, channel, image_handler=None, video_han
             prompt = seg["prompt"]
             use_refs = seg.get("use") == "reference"
             seconds = seg.get("seconds")
-            ref_label = " with references" if use_refs else ""
+            src_refs, src_failure = await _prepare_source_reference_images(
+                seg.get("source"), prompt, "video", _send,
+            )
+            if src_failure:
+                tool_results.append(src_failure)
+                continue
+            ref_label = " with references" if (use_refs or src_refs) else ""
             dur_label = f", {seconds}s" if seconds else ""
-            print(f"🎬 createvideo directive{ref_label}{dur_label}: {prompt[:100]}")
+            src_note = f" (incl. {len(src_refs)} source image(s))" if src_refs else ""
+            print(f"🎬 createvideo directive{ref_label}{dur_label}{src_note}: {prompt[:100]}")
             await _send(f"*🎬 Generating video{ref_label}... this may take a few minutes.*")
+            reference_images = _merge_reference_images(src_refs, use_refs, channel_name)
             result = await video_handler(
                 prompt,
-                reference_images=None if use_refs else [],
+                reference_images=reference_images,
                 reference_videos=None if use_refs else [],
                 seconds=seconds,
             )
-            await deliver_video(channel, result, prompt_slug=prompt, send_func=_send)
+            local_path = await deliver_video(channel, result, prompt_slug=prompt, send_func=_send)
+            # Record the delivered video (path -> mtime) so a later
+            # attachfiletochannel in the same turn can't re-post it verbatim.
+            # The mtime lets runcmd-modified copies (ffmpeg output written
+            # back to the same path) through — only identical re-posts are
+            # suppressed.
+            if local_path is not None and delivered_videos is not None:
+                try:
+                    delivered_videos[str(local_path)] = local_path.stat().st_mtime
+                except OSError:
+                    pass
+            # success = a local copy exists on disk (even if the Discord
+            # upload failed — the file is still usable for chaining).
+            error_text = None
+            if local_path is None:
+                if result is None:
+                    error_text = "no response from video model"
+                elif result.get("type") == "error":
+                    error_text = result.get("text", "video generation failed")
+                else:
+                    error_text = "generation, download, or local save failed"
+            tool_results.append({
+                "type": "video",
+                "prompt": prompt,
+                "path": str(local_path) if local_path else None,
+                "success": local_path is not None,
+                "error": error_text,
+            })
 
         elif seg["type"] == "readweb":
             url = seg["url"]
@@ -1934,7 +3030,7 @@ async def process_response(response_text, channel, image_handler=None, video_han
             success, content = await execute_readweb(url, token_budget=token_budget)
             icon = "✅" if success else "⚠️"
             print(f"{icon} readweb result: {content[:200]}")
-            readweb_results.append({
+            tool_results.append({"type": "readweb",
                 "url": url,
                 "success": success,
                 "output": content,
@@ -1947,10 +3043,42 @@ async def process_response(response_text, channel, image_handler=None, video_han
             success, content = await execute_websearch(query, token_budget=token_budget)
             icon = "✅" if success else "⚠️"
             print(f"{icon} websearch result: {content[:200]}")
-            websearch_results.append({
+            tool_results.append({"type": "websearch",
                 "query": query,
                 "success": success,
                 "output": content,
+            })
+
+        elif seg["type"] == "malformed":
+            # The opening tag could not be parsed even leniently. Nothing was
+            # executed; report it as a failed tool result so the tool-round
+            # loop calls the model again with the syntax hint and it can retry.
+            tag = seg["tag"]
+            raw = seg["raw"]
+            print(f"⚠️ malformed <{tag}> directive: {raw[:200]}")
+            await _send(f"*⚠️ Couldn't parse the `<{tag}>` directive (malformed attributes) — asking the model to retry.*")
+            tool_results.append({"type": "directive_error",
+                "tag": tag,
+                "raw": raw,
+                "success": False,
+                "output": _malformed_directive_hint(tag, raw),
+            })
+
+        elif seg["type"] == "haptic":
+            action = seg.get("action") or "vibrate"
+            print(f"💠 haptic directive: action={action!r} intensity={seg.get('intensity')!r} "
+                  f"position={seg.get('position')!r} duration={seg.get('duration')!r} "
+                  f"device={seg.get('device')!r} feature={seg.get('feature')!r}")
+            status = await _send(f"*💠 Haptics: {action}...*")
+            success, message = await execute_haptic(seg, block_runcmd=block_runcmd,
+                                                    status_message=status,
+                                                    db=db, channel_name=channel_name)
+            icon = "✅" if success else "⚠️"
+            print(f"{icon} haptic result: {message[:200]}")
+            tool_results.append({"type": "haptic",
+                "action": action,
+                "success": success,
+                "output": message,
             })
 
         elif seg["type"] == "readimage":
@@ -1960,7 +3088,7 @@ async def process_response(response_text, channel, image_handler=None, video_han
             success, result = await execute_readimage(source)
             if success:
                 print(f"✅ readimage result: loaded {result['display']}")
-                readimage_results.append({
+                tool_results.append({"type": "readimage",
                     "source": source,
                     "success": True,
                     "image_url": result["image_url"],
@@ -1970,7 +3098,7 @@ async def process_response(response_text, channel, image_handler=None, video_han
                 print(f"⚠️ readimage result: {result}")
                 if 'use <createimage use="reference">' not in result:
                     await _send(f"*⚠️ {result}*")
-                readimage_results.append({
+                tool_results.append({"type": "readimage",
                     "source": source,
                     "success": False,
                     "image_url": None,
@@ -1980,14 +3108,38 @@ async def process_response(response_text, channel, image_handler=None, video_han
         elif seg["type"] == "attachfiletochannel":
             source = seg["source"]
             print(f"📎 attachFileToChannel directive: {source}")
-            success, result = await execute_attachfiletochannel(source)
+            # Duplicate-delivery backstop: never re-post a video that
+            # createvideo already delivered to the user this turn. Only an
+            # exact match (same path AND unchanged mtime) is suppressed — a
+            # file the model modified via runcmd/ffmpeg posts normally.
+            if delivered_videos and not source.lower().startswith(("http://", "https://")):
+                _abs = os.path.abspath(source)
+                if _abs in delivered_videos:
+                    try:
+                        if os.path.getmtime(_abs) == delivered_videos[_abs]:
+                            print(f"📎 attachFileToChannel suppressed (duplicate of delivered video): {_abs}")
+                            tool_results.append({
+                                "type": "readskill",
+                                "path": source,
+                                "success": False,
+                                "output": (
+                                    "attachFileToChannel suppressed: this exact video was already "
+                                    "delivered to the user this turn. Do not re-post it. Only post "
+                                    "files your commands created or modified (e.g. ffmpeg output "
+                                    "written to a NEW path)."
+                                ),
+                            })
+                            continue
+                    except OSError:
+                        pass  # file vanished — let the executor report it
+            success, result = await execute_attachfiletochannel(source, token_budget=token_budget, channel_key=channel_name)
             if not success:
                 print(f"⚠️ attachFileToChannel result: {result}")
                 await _send(f"*⚠️ {result}*")
                 # Surface the error to the model in the next tool round via
-                # the readskill_results channel (reuses existing plumbing —
+                # the "readskill" tool_results channel (reuses existing plumbing —
                 # no tuple-shape change needed at any process_response callsite).
-                readskill_results.append({
+                tool_results.append({"type": "readskill",
                     "path": source,
                     "success": False,
                     "output": result,
@@ -2016,7 +3168,7 @@ async def process_response(response_text, channel, image_handler=None, video_han
 
             if not posted_to_discord:
                 await _send(f"*⚠️ attachFileToChannel: {discord_error}*")
-                readskill_results.append({
+                tool_results.append({"type": "readskill",
                     "path": source,
                     "success": False,
                     "output": f"attachFileToChannel: {discord_error}",
@@ -2026,12 +3178,12 @@ async def process_response(response_text, channel, image_handler=None, video_han
             # Feed the file's contents to the model via existing result
             # channels so the tool-round loop in llm_loop.py / idle.py picks
             # them up with no further changes:
-            #   - image -> readimage_results (model gets an image_url block)
-            #   - text  -> readskill_results (model gets the text inline)
-            #   - binary-> readskill_results (model gets a note that the
+            #   - image -> "readimage" tool result (model gets an image_url block)
+            #   - text  -> "readskill" tool result (model gets the text inline)
+            #   - binary-> "readskill" tool result (model gets a note that the
             #              file was posted but no content was extracted)
             if kind == "image":
-                readimage_results.append({
+                tool_results.append({"type": "readimage",
                     "source": source,
                     "success": True,
                     "image_url": result["image_url"],
@@ -2039,18 +3191,19 @@ async def process_response(response_text, channel, image_handler=None, video_han
                 })
             elif kind == "text":
                 preview = result["text_content"]
-                readskill_results.append({
+                tool_results.append({"type": "readskill",
                     "path": source,
                     "success": True,
                     "output": (
                         f"attachFileToChannel: posted text file '{filename}' "
                         f"({len(file_bytes)} bytes) to Discord and attached "
-                        f"its contents below for analysis.\n\n--- BEGIN FILE CONTENTS ---\n"
-                        f"{preview}\n--- END FILE CONTENTS ---"
+                        f"its contents below for analysis.\n\n"
+                        f"{begin('FILE CONTENTS')}\n"
+                        f"{preview}\n{end('FILE CONTENTS')}"
                     ),
                 })
             else:
-                readskill_results.append({
+                tool_results.append({"type": "readskill",
                     "path": source,
                     "success": True,
                     "output": (
@@ -2073,7 +3226,7 @@ async def process_response(response_text, channel, image_handler=None, video_han
             print(f"{icon} readskill result: {msg[:200]}")
             if not success:
                 await _send(f"*⚠️ Skill load failed: {msg}*")
-            readskill_results.append({
+            tool_results.append({"type": "readskill",
                 "path": skill_path,
                 "success": success,
                 "output": msg,
@@ -2259,14 +3412,35 @@ async def process_response(response_text, channel, image_handler=None, video_han
                     async with channel.typing():
                         await safe_send_chunked(channel, turn)
 
+        elif seg["type"] == "toolchain":
+            # Multi-step marker: no side effects. Its only job is to ride in
+            # tool_results so (a) should_skip_summary_round never short-circuits
+            # a lone image/video and (b) the loop makes its follow-up call.
+            tool_results.append({
+                "type": "toolchain",
+                "success": True,
+                "note": seg.get("content") or "",
+            })
+
         elif seg["type"] == "task":
             task_result = await _handle_task_directive(
                 seg, channel, db, channel_name, active_companion, _send,
             )
             if task_result:
                 # action=list — feed the task list back to the model via the
-                # readskill_results channel (existing tool-response plumbing,
+                # "readskill" tool_results channel (existing tool-response plumbing,
                 # same pattern as attachfiletochannel).
-                readskill_results.append(task_result)
+                tool_results.append({**task_result, "type": "readskill"})
 
-    return "\n\n".join(text_parts), runcmd_results, readweb_results, readimage_results, websearch_results, readskill_results, had_react, react_was_posted, had_journal_write
+    if _ignored_directives:
+        print(f"🔒 process_response: ignored {_ignored_directives} directive(s) "
+              f"(execute_tools=False)")
+
+    # Inline mode: if any directive executed, post trailing text (after the
+    # last directive) now too — display_text is then empty for any
+    # directive-containing response, so callers never re-send it.
+    if send_text_inline and inline_text_parts and text_parts:
+        await _flush_pending_text()
+
+    return ("\n\n".join(text_parts), tool_results, had_react, react_was_posted,
+            had_journal_write, "\n\n".join(inline_text_parts))

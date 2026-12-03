@@ -10,6 +10,7 @@ from . import state
 from .database import list_anchored_memories, save_message
 from .llm_prompt_builder import (
     SystemBlockOversizedError,
+    PayloadCannotFitError,
     _is_error_response,
     _is_context_overflow_error,
     attempt_context_recovery,
@@ -108,6 +109,7 @@ async def run_anchor_review(ctx, channel, prior_response_text, send_func=None):
             anchors_enabled=ctx.effective_anchors,
             social_mode=ctx.social_mode,
             block_runcmd=True,
+            companion_name=ctx.active_companion,
         )
         try:
             review_history = build_trimmed_history_for_payload(
@@ -132,10 +134,18 @@ async def run_anchor_review(ctx, channel, prior_response_text, send_func=None):
         # Re-trim the final payload (FIFO over DB history) so the request
         # cannot exceed the channel's context limit — same pattern as the
         # interactive text path in main.py.
-        _rv_end_idx = retrim_history_for_tool_round(
-            review_messages, len(review_history), ctx.current_context_limit,
-            ctx.channel_name, ctx.current_text_model,
-        )
+        try:
+            _rv_end_idx = retrim_history_for_tool_round(
+                review_messages, len(review_history), ctx.current_context_limit,
+                ctx.channel_name, ctx.current_text_model,
+            )
+        except PayloadCannotFitError:
+            # The review payload can't fit without truncating user content —
+            # skip this review (the journal entry itself is already saved;
+            # the next journal write retries the review).
+            print(f"🚫 [anchor_review] Review payload cannot fit the model's "
+                  f"context window even after trimming — skipping review")
+            return
 
         review_text, _ = await get_ai_response(
             review_messages, model=ctx.current_text_model,
@@ -174,7 +184,7 @@ async def run_anchor_review(ctx, channel, prior_response_text, send_func=None):
         # Execute any <manageAnchor> directives the LLM emitted. Pass
         # anchor_review_ctx=None so a journal directive inside the review
         # (rare but possible) cannot recurse back into this function.
-        review_display, _, _, _, _, _, _, _, _ = await process_response(
+        review_display, _, _, _, _, _ = await process_response(
             review_text, channel,
             token_budget=ctx.current_context_limit - estimate_tokens(
                 review_text, channel_key=ctx.channel_name),

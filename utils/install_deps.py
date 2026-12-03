@@ -13,8 +13,14 @@ import importlib.metadata as _ilm
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import textwrap
+import threading
+import time
+import urllib.error as _urlerr
+import urllib.request as _urlreq
 
 # ── Auto-activate ~/alcove-env (macOS / Linux / Windows) ────────────
 if not os.environ.get("VIRTUAL_ENV") and sys.prefix == sys.base_prefix:
@@ -32,13 +38,165 @@ if not os.environ.get("VIRTUAL_ENV") and sys.prefix == sys.base_prefix:
             # Windows os.execv is not a true exec (it spawns a new process
             # and mangles arguments containing spaces), so launch a
             # subprocess instead and forward its exit code.
-            import subprocess
             try:
                 completed = subprocess.run([_venv_python] + sys.argv)
             except KeyboardInterrupt:
                 sys.exit(130)
             sys.exit(completed.returncode)
         os.execv(_venv_python, [_venv_python] + sys.argv)
+
+
+# ── Tee logging into <project root>/logs/ ──────────────────────────
+# Mirror this script's stdout/stderr into a timestamped log file under
+# logs/ (naming convention shared with the launcher logs: alcove_ and
+# upgrade_ prefixes). Installed after the venv re-exec block above so
+# the log captures the post-re-exec run too (and the pre-exec copy's
+# re-exec prints stay on console, which is all it does). The file is
+# swept by the daily purge task (modules/purge.py, LOG_RETENTION_DAYS).
+#
+# The console gets the full-colour UI (ANSI styling, spinner and progress
+# redraws); the log gets a clean plain-text transcript of the same run:
+# escape codes are stripped and redrawn "\r" frames collapse to the final
+# state of each line. Extra detail (full pip error output) is added to the
+# log only, via _log_only().
+from datetime import datetime as _dt
+from pathlib import Path as _Path
+
+_SCRIPT_DIR = _Path(__file__).resolve().parent
+_PROJECT_ROOT = _SCRIPT_DIR.parent if _SCRIPT_DIR.name == "utils" else _SCRIPT_DIR
+_LOGS_DIR = _PROJECT_ROOT / "logs"
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_LOG_SINKS = []          # open log file handles that receive the transcript
+
+
+def _log_line(line):
+    """Reduce one raw console line to what a reader of the log should see:
+    only the final state after any "\r" redraws, with ANSI codes removed."""
+    if "\r" in line:
+        line = line.rsplit("\r", 1)[1]
+    return _ANSI_RE.sub("", line).rstrip()
+
+
+def _log_only(text):
+    """Write text to the log file(s) only (never the console)."""
+    for fh in _LOG_SINKS:
+        try:
+            fh.write(text.rstrip("\n") + "\n")
+            fh.flush()
+        except Exception:
+            pass
+
+
+class _TeeStream:
+    """Write-through wrapper: every write goes to the console stream AND
+    the shared log file(s), the latter as cleaned plain text (see above).
+    Partial lines are buffered until their newline arrives."""
+
+    def __init__(self, stream, log_fhs):
+        self._stream = stream
+        self._logs = list(log_fhs)
+        self._buf = ""
+
+    def write(self, data):
+        try:
+            self._stream.write(data)
+        except Exception:
+            pass
+        try:
+            self._buf += data.replace("\r\n", "\n")
+            if "\n" in self._buf:
+                *lines, self._buf = self._buf.split("\n")
+                out = "".join(_log_line(ln) + "\n" for ln in lines)
+                for fh in self._logs:
+                    fh.write(out)
+                    fh.flush()
+            elif "\r" in self._buf:
+                # Animated line (spinner / progress): keep only the latest
+                # frame so the buffer cannot grow without bound.
+                self._buf = self._buf[self._buf.rfind("\r"):]
+        except Exception:
+            pass
+        return len(data)
+
+    def flush_pending(self):
+        """Log a trailing partial line (no newline yet), if any."""
+        try:
+            if self._buf:
+                out = _log_line(self._buf) + "\n"
+                self._buf = ""
+                for fh in self._logs:
+                    fh.write(out)
+                    fh.flush()
+        except Exception:
+            pass
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except Exception:
+            pass
+        for fh in self._logs:
+            try:
+                fh.flush()
+            except Exception:
+                pass
+
+    def isatty(self):
+        try:
+            return self._stream.isatty()
+        except Exception:
+            return False
+
+    def fileno(self):
+        return self._stream.fileno()
+
+    def reconfigure(self, **kwargs):
+        try:
+            self._stream.reconfigure(**kwargs)
+        except Exception:
+            pass
+
+
+def _start_tee_log(prefix):
+    """Install the tee wrappers; return the log path (or None on failure —
+    logging must never break the installer)."""
+    try:
+        _LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = _LOGS_DIR / f"{prefix}_{_dt.now().strftime('%Y%m%d_%H%M%S')}.log"
+        log_fh = open(log_path, "w", encoding="utf-8", errors="replace",
+                      buffering=1)
+        sinks = [log_fh]
+        console_out, console_err = sys.stdout, sys.stderr
+        # When imported by upgrade.py, sys.stdout is already upgrade's own
+        # tee. Write the console output to the real stream underneath it
+        # (so raw ANSI/spinner frames don't land in upgrade's log) and feed
+        # upgrade's log file the same cleaned transcript as ours.
+        outer_log = getattr(sys.stdout, "_log", None)
+        inner = getattr(sys.stdout, "_stream", None)
+        if outer_log is not None and inner is not None:
+            console_out = inner
+            sinks.append(outer_log)
+        inner_err = getattr(sys.stderr, "_stream", None)
+        if getattr(sys.stderr, "_log", None) is not None and inner_err is not None:
+            console_err = inner_err
+        _LOG_SINKS[:] = sinks
+        sys.stdout = _TeeStream(console_out, sinks)
+        sys.stderr = _TeeStream(console_err, sinks)
+        return log_path
+    except Exception:
+        return None
+
+
+_LOG_PATH = _start_tee_log("install_deps")
+
+
+def _flush_log():
+    """Flush any partial trailing line of the transcript to the log."""
+    for s in (sys.stdout, sys.stderr):
+        fp = getattr(s, "flush_pending", None)
+        if fp:
+            fp()
 
 
 # ============================================================================
@@ -155,6 +313,7 @@ DEPENDENCIES = [
     ("tokenizers", "tokenizers", "Fast tokenizer for bge-m3 ONNX model", True),
     ("croniter", "croniter", "Cron expression parser (scheduled prompts)", True),
     ("cron-descriptor", "cron_descriptor", "Human-readable cron descriptions (task schedules)", False),
+    ("buttplug", "buttplug", "Haptic client library (device control) for Intiface", False),
 ]
 
 
@@ -248,7 +407,7 @@ def install_package(pip_name, force_reinstall=False, no_cache=False,
         if result.returncode == 0:
             return True, result.stdout.strip()
         else:
-            return False, result.stderr.strip()
+            return False, (result.stderr or result.stdout or "").strip()
     except subprocess.TimeoutExpired:
         return False, f"Installation timed out ({timeout}s)"
     except Exception as e:
@@ -276,20 +435,299 @@ _DOC_URL = "https://ai-alcove.neocities.org/"
 _MSVC_ERROR_SIGNATURE = "Microsoft Visual C++ 14.0 or greater is required"
 
 
-def _print_pip_error_tail(output, indent="     ", max_lines=5, max_chars=120):
+# ── Console UI ────────────────────────────────────────────────────────────
+# Look and feel mirror utils/wizard.py (same palette, gradient logo, rounded
+# panels and rule-style section titles). Unlike the wizard menu this is a
+# streaming, non-interactive display: it draws on the normal screen (no
+# alternate screen, no key input, no extra prompts) so the final result stays
+# visible after the script exits — wizard.py shows its own "Press ENTER"
+# afterwards.
+#
+# wizard.py is imported only for its palette/logo constants; if it is missing
+# or older (e.g. the updater running an older release's copy) the built-in
+# defaults below are used, so the installer can never fail because of the UI.
+try:
+    if str(_SCRIPT_DIR) not in sys.path:
+        sys.path.insert(0, str(_SCRIPT_DIR))
+    import wizard as _WZ
+except Exception:
+    _WZ = None
+
+
+def _wz(name, default):
+    return getattr(_WZ, name, default)
+
+
+C_ACCENT = _wz("C_ACCENT", "38;5;80")
+C_OK = _wz("C_OK", "38;5;78")
+C_ERR = _wz("C_ERR", "38;5;203")
+C_WARN = _wz("C_WARN", "38;5;215")
+C_DIM = _wz("C_DIM", "38;5;245")
+C_BORDER = _wz("C_BORDER", "38;5;67")
+C_TITLE = _wz("C_TITLE", "1;38;5;255")
+C_NAME = "1;38;5;255"
+GRADIENT = _wz("GRADIENT", ["38;5;51", "38;5;45", "38;5;39", "38;5;75", "38;5;111"])
+LOGO = _wz("LOGO", [
+    r"    _    _     ____ _____     _______",
+    r"   / \  | |   / ___/ _ \ \   / / ____|",
+    r"  / _ \ | |  | |  | | | \ \ / /|  _|",
+    r" / ___ \| |__| |__| |_| |\ V / | |___",
+    r"/_/   \_\_____\____\___/  \_/  |_____|",
+])
+TAGLINE = "Dependency Installer"
+
+_FANCY = False       # colour + live (spinner / progress) redraws
+_WIDTH = 76          # panel width (same rule as wizard.layout())
+_NAME_W = 16         # name column in package rows
+_SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+_ICONS = {
+    "ok":   ("✔", C_OK),
+    "bad":  ("✖", C_ERR),
+    "warn": ("!", C_WARN),
+    "info": ("·", C_DIM),
+}
+
+
+def _init_ui():
+    """Decide colour/live mode and prepare the console. Safe to call twice."""
+    global _FANCY, _WIDTH
+    try:
+        _FANCY = bool(sys.stdout and sys.stdout.isatty()
+                      and os.environ.get("TERM") != "dumb"
+                      and os.getenv("NO_COLOR") is None)
+    except Exception:
+        _FANCY = False
+    if os.name == "nt":
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+        if _FANCY:
+            os.system("")            # enable VT escape processing
+    cols = shutil.get_terminal_size((80, 24)).columns
+    _WIDTH = max(48, min(76, cols - 2))
+
+
+def _s(text, *codes):
+    """Style text (no-op when colour is off)."""
+    if _FANCY and codes:
+        return "\x1b[" + ";".join(codes) + "m" + text + "\x1b[0m"
+    return text
+
+
+def _vlen(text):
+    return len(_ANSI_RE.sub("", text))
+
+
+def _pad(text, width):
+    return text + " " * max(0, width - _vlen(text))
+
+
+def _clip(text, width):
+    return text if len(text) <= width else text[:max(0, width - 1)] + "…"
+
+
+def _wrap(text, width, indent="", hang=None):
+    """Word-wrap plain text; paragraphs split on newlines."""
+    hang = indent if hang is None else hang
+    out = []
+    for para in text.split("\n"):
+        if not para.strip():
+            out.append("")
+            continue
+        out.extend(textwrap.wrap(para, width, initial_indent=indent,
+                                 subsequent_indent=hang, break_long_words=True,
+                                 break_on_hyphens=False) or [""])
+    return out
+
+
+def _split_path(value, width):
+    """Split a long path/string into chunks of at most `width`, preferring to
+    break right after a path separator."""
+    chunks = []
+    while len(value) > width:
+        cut = max(value.rfind("/", 0, width), value.rfind("\\", 0, width)) + 1
+        if cut < width // 2:
+            cut = width
+        chunks.append(value[:cut])
+        value = value[cut:]
+    chunks.append(value)
+    return chunks
+
+
+def _box(title, lines, code=None):
+    """Rounded panel with a title in the top border (as in wizard.py).
+    `lines` must already fit the inner width (use _wrap)."""
+    code = code or C_BORDER
+    inner = _WIDTH - 4
+    t = _clip(title, _WIDTH - 8)
+    print(_s("╭─ ", code) + _s(t, C_TITLE)
+          + _s(" " + "─" * max(1, _WIDTH - 5 - len(t)) + "╮", code))
+    for line in lines:
+        if _vlen(line) > inner:          # safety net: never break the border
+            line = _clip(_ANSI_RE.sub("", line), inner)
+        print(_s("│", code) + " " + _pad(line, inner) + " " + _s("│", code))
+    print(_s("╰" + "─" * (_WIDTH - 2) + "╯", code))
+
+
+def _section(title):
+    """Rule-style section heading."""
+    t = _clip(title, _WIDTH - 6)
+    print()
+    print(_s("── ", C_BORDER) + _s(t, C_TITLE)
+          + _s(" " + "─" * max(1, _WIDTH - 5 - len(t)), C_BORDER))
+    print()
+
+
+def _tag(required):
+    return "req" if required else "opt"
+
+
+def _row(kind, name, desc="", tag="", nw=None):
+    """One aligned status row:  ✔ name        description          req"""
+    icon, code = _ICONS[kind]
+    nw = nw or _NAME_W
+    dw = _WIDTH - 2 - 2 - nw - 2 - (4 if tag else 0)
+    desc = _clip(desc, dw)
+    line = ("  " + _s(icon, code, "1") + " "
+            + _s(_clip(name, nw).ljust(nw), C_NAME) + "  ")
+    if tag:
+        line += desc.ljust(dw) + " " + _s(tag, C_ACCENT if tag == "req" else C_DIM)
+    else:
+        line += desc
+    print(line)
+
+
+def _sub(text, *codes):
+    """Indented, wrapped detail text under a row."""
+    for ln in _wrap(text, _WIDTH - 6):
+        print("      " + _s(ln, *codes))
+
+
+def _sub_clip(text, *codes):
+    """Indented single line, clipped (used for raw pip output)."""
+    print("      " + _s(_clip(text, _WIDTH - 6), *codes))
+
+
+def _live(text):
+    """Redraw the current line in place (console only)."""
+    if _FANCY:
+        sys.stdout.write("\r\x1b[2K" + text)
+        sys.stdout.flush()
+
+
+def _live_clear():
+    if _FANCY:
+        sys.stdout.write("\r\x1b[2K")
+        sys.stdout.flush()
+
+
+class _Working:
+    """Context manager showing `⠋ name  label  12s` while a blocking step
+    runs. Console: animated line replaced by the caller's result row.
+    Log / non-colour output: a single "· name  label…" start line, so a run
+    that dies mid-step still shows which step it was in."""
+
+    def __init__(self, name, label, nw=None):
+        self._name, self._label = name, label
+        self._nw = nw or _NAME_W
+        self._stop = threading.Event()
+        self._thread = None
+        self._t0 = 0.0
+
+    def _run(self):
+        i = 0
+        nw = self._nw
+        dw = _WIDTH - nw - 14
+        while not self._stop.is_set():
+            el = int(time.monotonic() - self._t0)
+            suffix = f"  {el}s" if el >= 3 else ""
+            _live("  " + _s(_SPIN[i % len(_SPIN)], C_ACCENT) + " "
+                  + _s(_clip(self._name, nw).ljust(nw), C_NAME) + "  "
+                  + _clip(self._label, dw) + _s(suffix, C_DIM))
+            i += 1
+            self._stop.wait(0.09)
+
+    def __enter__(self):
+        self._t0 = time.monotonic()
+        if _FANCY:
+            _log_only(f"· {self._name}  {self._label}…")
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        else:
+            _row("info", self._name, self._label + "…", nw=self._nw)
+        return self
+
+    def __exit__(self, *exc):
+        if self._thread is not None:
+            self._stop.set()
+            self._thread.join()
+            _live_clear()
+        return False
+
+
+def _pip(name, label, spec, nw=None, **kw):
+    """install_package() with a live indicator."""
+    with _Working(name, label, nw=nw):
+        return install_package(spec, **kw)
+
+
+def _fmt_bytes(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.2f} GB"
+
+
+def _print_header():
+    """Logo + info panel (same look as the wizard)."""
+    print()
+    rows = shutil.get_terminal_size((80, 24)).lines
+    if rows >= 22:
+        logo_w = max(len(ln) for ln in LOGO)
+        for i, ln in enumerate(LOGO):
+            print(" " * ((_WIDTH - logo_w) // 2)
+                  + _s(ln.ljust(logo_w), GRADIENT[i % len(GRADIENT)], "1"))
+        print(" " * max(0, (_WIDTH - len(TAGLINE)) // 2) + _s(TAGLINE, C_DIM))
+        print()
+
+    lw = 8
+    vw = _WIDTH - 4 - lw
+
+    def kv(label, value):
+        chunks = _split_path(value, vw)
+        return ([_s(label.ljust(lw), C_DIM) + chunks[0]]
+                + [" " * lw + c for c in chunks[1:]])
+
+    lines = kv("Python", f"{sys.version.split()[0]} ({platform.machine()})")
+    lines += kv("Path", sys.executable)
+    if _LOG_PATH is not None:
+        lines += kv("Log", str(_LOG_PATH))
+    _box("Install / Update Dependencies", lines)
+
+
+# ── Windows native-build preflight + MSVC advisory ────────────────────────
+def _print_pip_error_tail(output, label="", max_lines=5):
     """Show the tail of a failed pip command's captured output.
 
     The old print showed only the LAST stderr line truncated to 80 chars,
     which hid the real error behind pip's final "error: failed-wheel-build-
     for-install" wrapper (e.g. the missing-MSVC message inside the
     "N lines of output" block was invisible without re-running pip by hand).
+    The console shows the clipped tail; the log gets pip's complete output.
     """
+    _log_only(f"--- full pip output{' (' + label + ')' if label else ''} ---\n"
+              f"{(output or '(none)').rstrip()}\n--- end pip output ---")
     lines = [ln for ln in (output or "").split("\n") if ln.strip()]
     if not lines:
-        print(f"{indent}Unknown error")
+        _sub("Unknown error", C_ERR)
         return
     for ln in lines[-max_lines:]:
-        print(f"{indent}{ln.strip()[:max_chars]}")
+        _sub_clip(ln.strip(), C_DIM)
 
 
 def _pause_for_acknowledgment():
@@ -303,11 +741,17 @@ def _pause_for_acknowledgment():
     try:
         if not sys.stdin.isatty():
             return
-        input("      Press Enter to continue... ")
+        sys.stdout.write("  " + _s("Review the notice above, then press Enter "
+                                    "to continue... ", C_DIM))
+        sys.stdout.flush()
+        input()
+        print()
     except EOFError:
         print()
     except KeyboardInterrupt:
-        print("\n  Interrupted by user — aborting install.")
+        print()
+        print(_s("  Interrupted by user — aborting install.", C_WARN))
+        _flush_log()
         sys.exit(130)
 
 
@@ -320,32 +764,41 @@ def _print_msvc_advisory(pip_name, failed=False):
     are skipping the install instead.
     """
     py_ver = sys.version.split()[0]
-    print()
-    print(f"  ⚠️  {pip_name}: no prebuilt wheel matches Python {py_ver} on")
-    print( "      Windows, and the Microsoft Visual C++ toolset is not installed,")
-    if failed:
-        print( "      so pip's attempt to compile the package from source failed.")
-    else:
-        print( "      so pip would have to compile it from source. Skipping.")
-    print()
-    print( "      To fix, do ONE of:")
-    print()
-    print( "        1. Install the latest Microsoft C++ Build Tools:")
-    print( "           https://visualstudio.microsoft.com/visual-cpp-build-tools/")
-    print( "           In the installer, tick \"Desktop development with C++\"")
-    print( "           (keep the MSVC v143 + Windows 11 SDK defaults), then re-run")
-    print( "           install_deps.py. NOTE: installing the Build Tools alone is")
-    print( "           NOT enough — the \"Desktop development with C++\" workload")
-    print( "           checkbox is what actually provides the compiler.")
-    print()
-    print( "        2. Or run Alcove on Python 3.13, for which this package ships a")
-    print( "           prebuilt wheel (no compiler needed at all).")
+    w = _WIDTH - 4
+    lines = []
+
+    def para(text, *codes, indent="", hang=None):
+        lines.extend(_s(ln, *codes) for ln in _wrap(text, w, indent, hang))
+
+    para(f"{pip_name}: no prebuilt wheel matches Python {py_ver} on Windows, "
+         "and the Microsoft Visual C++ toolset is not installed, so "
+         + ("pip's attempt to compile the package from source failed."
+            if failed else
+            "pip would have to compile it from source. Skipping."))
+    lines.append("")
+    para("To fix, do ONE of:", "1")
+    lines.append("")
+    para("1. Install the latest Microsoft C++ Build Tools:", indent="", hang="   ")
+    for chunk in _split_path("https://visualstudio.microsoft.com/visual-cpp-build-tools/",
+                             w - 3):
+        lines.append("   " + _s(chunk, C_ACCENT))
+    para("In the installer, tick \"Desktop development with C++\" (keep the MSVC "
+         "v143 + Windows 11 SDK defaults), then re-run install_deps.py. NOTE: "
+         "installing the Build Tools alone is NOT enough — the \"Desktop "
+         "development with C++\" workload checkbox is what actually provides "
+         "the compiler.", indent="   ")
+    lines.append("")
+    para("2. Or run Alcove on Python 3.13, for which this package ships a "
+         "prebuilt wheel (no compiler needed at all).", hang="   ")
     if pip_name in _NATIVE_OPTIONAL:
-        print()
-        print( "      This package is optional — live voice (!joinLive) needs it,")
-        print( "      but the rest of the bot runs fine without it.")
+        lines.append("")
+        para("This package is optional — live voice (!joinLive) needs it, but "
+             "the rest of the bot runs fine without it.", C_WARN)
+    lines.append("")
+    para("See the Alcove Upgrade Manual:")
+    lines.extend(_s(chunk, C_ACCENT) for chunk in _split_path(_DOC_URL, w))
     print()
-    print(f"      See the Alcove Upgrade Manual: {_DOC_URL}")
+    _box("Action needed: C++ Build Tools", lines, C_WARN)
     print()
     # Force the user to acknowledge the advisory before the installer moves
     # on — without this, the very next section scrolls it away immediately.
@@ -372,11 +825,12 @@ def _native_optional_preflight(pip_name):
     # --dry-run; on older pips the flag itself errors, which we treat as
     # "inconclusive" and let the real install + trap handle it.
     try:
-        probe = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "--dry-run",
-             "--only-binary=:all:", pip_name],
-            capture_output=True, text=True, timeout=90,
-        )
+        with _Working(pip_name, "checking for a prebuilt wheel"):
+            probe = subprocess.run(
+                [sys.executable, "-m", "pip", "install", "--dry-run",
+                 "--only-binary=:all:", pip_name],
+                capture_output=True, text=True, timeout=90,
+            )
         if probe.returncode == 0:
             return "install"  # wheel exists — no compiler needed
         combined = (probe.stdout or "") + "\n" + (probe.stderr or "")
@@ -397,12 +851,13 @@ def _native_optional_preflight(pip_name):
         "Microsoft Visual Studio", "Installer", "vswhere.exe",
     )
     try:
-        result = subprocess.run(
-            [vswhere, "-latest", "-products", "*",
-             "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-             "-property", "installationPath"],
-            capture_output=True, text=True, timeout=15,
-        )
+        with _Working(pip_name, "looking for the C++ build tools"):
+            result = subprocess.run(
+                [vswhere, "-latest", "-products", "*",
+                 "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                 "-property", "installationPath"],
+                capture_output=True, text=True, timeout=15,
+            )
         if result.returncode == 0 and result.stdout.strip():
             return "install"  # toolset present — source build will succeed
     except Exception:
@@ -457,7 +912,7 @@ def _pycord_is_pr_build():
     return _PYCORD_PR_COMMIT_SHORT in ver.lower() or "+" in ver
 
 
-def _ensure_pycord_fix(force_repair=False):
+def _ensure_pycord_fix(force_repair=False, nw=None):
     """Ensure the installed pycord has the DAVE voice-receive fix (PR #3159).
 
     - fix present, force_repair=False -> no-op (idempotent).
@@ -467,39 +922,134 @@ def _ensure_pycord_fix(force_repair=False):
     - fix absent                      -> force-reinstall the PR build from
       the git URL with --no-cache-dir (also repairs the discord/ namespace).
 
-    Returns True on success, False on failure.
+    Prints its own status row. Returns (ok, action) where action is one of
+    "present" (nothing to do), "repaired", "installed", or "failed".
     """
+    name = "py-cord[voice]"
     fix_present = _pycord_fix_present()
     if fix_present and not force_repair:
-        print("  ✅ pycord DAVE voice-receive fix already present (PR #3159)")
-        return True
+        _row("ok", name, "DAVE voice-receive fix present (PR #3159)", "req", nw=nw)
+        return True, "present"
     if fix_present and force_repair:
         if _pycord_is_pr_build():
-            print("  ✅ pycord PR build already installed (namespace intact)")
-            return True
-        print("  Re-installing py-cord[voice] (namespace repair)... ", end="", flush=True)
-        success, output = install_package("py-cord[voice]", force_reinstall=True)
+            _row("ok", name, "PR build intact (namespace OK)", "req", nw=nw)
+            return True, "present"
+        success, output = _pip(name, "re-installing (namespace repair)",
+                               "py-cord[voice]", nw=nw, force_reinstall=True)
         if success:
-            print("✅")
-        else:
-            print("❌")
-            _print_pip_error_tail(output)
-            _explain_pip_failure("py-cord[voice]", output)
-        return success
-    print("  Installing pycord PR #3159 (DAVE voice-receive fix)... ", end="", flush=True)
-    success, output = install_package(
-        _PYCORD_PR_SPEC,
-        force_reinstall=True,
-        no_cache=True,
-        timeout=600,
-    )
+            _row("ok", name, "re-installed (namespace repair)", "req", nw=nw)
+            return True, "repaired"
+        _row("bad", name, "re-install failed", "req", nw=nw)
+        _print_pip_error_tail(output, name)
+        _explain_pip_failure("py-cord[voice]", output)
+        return False, "failed"
+    success, output = _pip(name, "installing PR #3159 (DAVE voice fix)",
+                           _PYCORD_PR_SPEC, nw=nw, force_reinstall=True,
+                           no_cache=True, timeout=600)
     if success:
-        print("✅")
-    else:
-        print("❌")
-        _print_pip_error_tail(output)
-        _explain_pip_failure("py-cord PR #3159", output)
-    return success
+        _row("ok", name, "PR #3159 installed (DAVE voice-receive fix)", "req", nw=nw)
+        return True, "installed"
+    _row("bad", name, "PR #3159 install failed", "req", nw=nw)
+    _print_pip_error_tail(output, name)
+    _explain_pip_failure("py-cord PR #3159", output)
+    return False, "failed"
+
+
+# ── bge-m3 model download ─────────────────────────────────────────────────
+def _fmt_pair(done, total):
+    """'29.0/85.8 MB' — both numbers in the unit of the total."""
+    for unit, div in (("GB", 1024 ** 3), ("MB", 1024 ** 2), ("KB", 1024)):
+        if total >= div:
+            prec = 2 if unit == "GB" else 1
+            return f"{done / div:.{prec}f}/{total / div:.{prec}f} {unit}"
+    return f"{int(done)}/{int(total)} B"
+
+
+def _progress_line(name, done, total, rate, nw):
+    """Build the live download line, dropping detail to fit the width."""
+    frac = min(1.0, done / total) if total else 0.0
+    barw = 8
+    filled = int(barw * frac)
+    segs = [
+        ("[" + "█" * filled + "░" * (barw - filled) + "]", C_ACCENT),
+        (f"{int(frac * 100):>3d}%", C_NAME),
+        (_fmt_pair(done, total) if total else _fmt_bytes(done), None),
+        (f"{_fmt_bytes(rate)}/s", C_DIM),
+    ]
+    head = "  " + _s("↓", C_ACCENT, "1") + " " + _s(_clip(name, nw).ljust(nw), C_NAME)
+    used = 2 + 2 + nw
+    out = head
+    for text, code in segs:
+        if used + 2 + len(text) > _WIDTH:
+            break
+        out += "  " + (_s(text, code) if code else text)
+        used += 2 + len(text)
+    return out
+
+
+def _download_file(opener, url, dest, expected, nw):
+    """Download url -> dest, streaming to dest + ".part" and resuming a
+    partial file with an HTTP Range request. The final name only appears once
+    the download is complete and its size verified. Returns (ok, message)."""
+    part = dest + ".part"
+    name = os.path.basename(dest)
+    for attempt in (1, 2):
+        offset = os.path.getsize(part) if os.path.exists(part) else 0
+        req = _urlreq.Request(url)
+        if offset:
+            req.add_header("Range", f"bytes={offset}-")
+        try:
+            resp = opener.open(req, timeout=60)
+        except _urlerr.HTTPError as e:
+            if e.code == 416 and offset and attempt == 1:
+                os.remove(part)         # stale / oversized partial: start over
+                continue
+            return False, f"HTTP {e.code} {e.reason}"
+        except Exception as e:
+            return False, str(e)
+
+        with resp:
+            status = getattr(resp, "status", 200)
+            if offset and status != 206:
+                offset = 0              # server ignored Range: restart file
+            total = None
+            content_range = resp.headers.get("Content-Range") or ""
+            length = resp.headers.get("Content-Length") or ""
+            if status == 206 and "/" in content_range \
+                    and content_range.rsplit("/", 1)[1].isdigit():
+                total = int(content_range.rsplit("/", 1)[1])
+            elif length.isdigit():
+                total = offset + int(length)
+
+            done, start, t0, last = offset, offset, time.monotonic(), 0.0
+            try:
+                with open(part, "ab" if offset else "wb") as fh:
+                    while True:
+                        chunk = resp.read(1024 * 1024)   # 1MB: never hold 2GB in RAM
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        done += len(chunk)
+                        now = time.monotonic()
+                        if now - last >= 0.1:
+                            last = now
+                            rate = (done - start) / max(0.001, now - t0)
+                            _live(_progress_line(name, done, total or expected,
+                                                 rate, nw))
+            except Exception as e:
+                _live_clear()
+                return False, f"{e} (partial file kept; re-run to resume)"
+
+        _live_clear()
+        size = os.path.getsize(part)
+        if total is not None and size != total:
+            return False, (f"incomplete: {_fmt_bytes(size)} of {_fmt_bytes(total)} "
+                           "(re-run to resume)")
+        if total is None and size < int(expected * 0.9):
+            return False, f"truncated ({size} bytes)"
+        os.replace(part, dest)
+        return True, _fmt_bytes(size)
+    return False, "download failed"
 
 
 def preload_chromadb_embeddings():
@@ -508,8 +1058,9 @@ def preload_chromadb_embeddings():
     The model files live on HuggingFace under BAAI/bge-m3/onnx/ and are
     downloaded to ~/.cache/chroma/onnx_models/bge-m3/ (co-located with the
     old all-MiniLM-L6-v2 cache that ChromaDB's DefaultEmbeddingFunction
-    used). Files are skip-if-present with size verification so the 2.27GB
-    model.onnx_data can resume across flaky connections.
+    used). Files are skip-if-present with size verification, and an
+    interrupted download resumes from its .part file, so the 2.27GB
+    model.onnx_data survives flaky connections.
 
     The old ~/.cache/chroma/onnx_models/all-MiniLM-L6-v2/ directory (166MB)
     is left untouched; it can be deleted manually after the first successful
@@ -517,10 +1068,10 @@ def preload_chromadb_embeddings():
     """
     import os as _os
     import ssl as _ssl
-    import urllib.request as _urlreq
 
     _BGE_M3_BASE = "https://huggingface.co/BAAI/bge-m3/resolve/main/onnx"
     _CACHE_ROOT = _os.path.expanduser("~/.cache/chroma/onnx_models/bge-m3")
+    nw = 24
 
     # Build an HTTPS opener backed by certifi's CA bundle. macOS system Python
     # ships without root CA certs configured for urllib, which causes
@@ -539,10 +1090,9 @@ def preload_chromadb_embeddings():
             _ssl_context = _ssl.create_default_context()
         except Exception:
             _ssl_context = _ssl._create_unverified_context()
-            print("  ⚠️  certifi not available — using unverified SSL context "
-                  "(install certifi for proper certificate validation)")
-    _https_handler = _urlreq.HTTPSHandler(context=_ssl_context)
-    _opener = _urlreq.build_opener(_https_handler)
+            _row("warn", "certifi", "not available — using unverified SSL context",
+                 nw=nw)
+    _opener = _urlreq.build_opener(_urlreq.HTTPSHandler(context=_ssl_context))
 
     # (filename, expected_size_bytes). Sizes verified from the HF repo at
     # the time of implementation. The size check is a sanity guard, not a
@@ -554,91 +1104,79 @@ def preload_chromadb_embeddings():
         ("tokenizer.json", 17_100_000),             # ~17.1 MB (HF tokenizer)
         ("config.json", 698),                       # 698 B
         ("special_tokens_map.json", 964),           # 964 B
-        ("tokenizer_config.json", 1_170),            # ~1.17 kB
+        ("tokenizer_config.json", 1_170),           # ~1.17 kB
         ("Constant_7_attr__value", 65_600),         # ~65.6 kB (ONNX constant)
     ]
 
     _os.makedirs(_CACHE_ROOT, exist_ok=True)
 
-    print(f"  Target dir: {_CACHE_ROOT}")
-    print(f"  Total download: ~2.29 GB (first install only; resumes on interruption)")
-    print()
-
-    all_present = True
+    # Sort files into "already complete" and "needs downloading". The size
+    # check is approximate — the expected sizes are rounded down from the exact
+    # HF sizes so a complete file always passes. A final-named file below the
+    # 90% threshold is a truncated leftover from an older run (which wrote
+    # straight to the final name): keep its bytes as the resume point.
+    present, todo = 0, []
     for fname, expected_approx in _FILES:
         dest = _os.path.join(_CACHE_ROOT, fname)
-        # Skip if present and non-trivially sized (size check is approximate —
-        # the expected sizes are rounded down from the exact HF sizes so a
-        # complete download always passes; a truncated one is caught by the
-        # 90% threshold below).
         if _os.path.exists(dest):
-            actual = _os.path.getsize(dest)
-            if actual >= int(expected_approx * 0.9):
+            if _os.path.getsize(dest) >= int(expected_approx * 0.9):
+                present += 1
                 continue
-            print(f"  ⚠️  {fname} present but truncated ({actual} < "
-                  f"{int(expected_approx * 0.9)} bytes) — re-downloading")
             try:
-                _os.remove(dest)
+                if _os.path.exists(dest + ".part"):
+                    _os.remove(dest)
+                else:
+                    _os.replace(dest, dest + ".part")
             except OSError:
                 pass
+        todo.append((fname, expected_approx))
 
+    _sub("Target directory:", C_DIM)
+    for chunk in _split_path(_CACHE_ROOT, _WIDTH - 8):
+        print("        " + _s(chunk, C_DIM))
+    if not todo:
+        _row("ok", "bge-m3 ONNX model", f"all {len(_FILES)} files present", nw=nw)
+        return True, None
+    remaining = sum(e for _, e in todo)
+    _sub(f"Downloading {len(todo)} file(s), ~{_fmt_bytes(remaining)} "
+         "(first install only; resumes on interruption)", C_DIM)
+    print()
+    if present:
+        _row("ok", "bge-m3 files", f"{present} of {len(_FILES)} already present", nw=nw)
+
+    all_present = True
+    for fname, expected_approx in todo:
+        dest = _os.path.join(_CACHE_ROOT, fname)
         url = f"{_BGE_M3_BASE}/{fname}"
-        size_mb = expected_approx / (1024 * 1024)
-        size_str = f"{size_mb:.1f}MB" if size_mb >= 1 else f"{expected_approx}B"
-        print(f"  Downloading {fname} ({size_str})... ", end="", flush=True)
-        try:
-            # Stream the download via the certifi-backed opener. We write
-            # chunk-by-chunk to dest so the 2.27GB model.onnx_data never
-            # loads fully into RAM (critical for small hosts). The opener's
-            # HTTPS handler uses the certifi CA bundle for cert validation.
-            _done = False
-            with _opener.open(url) as _resp:
-                with open(dest, "wb") as _f:
-                    while True:
-                        _chunk = _resp.read(1024 * 1024)  # 1MB chunks
-                        if not _chunk:
-                            break
-                        _f.write(_chunk)
-                _done = True
-            if not _done:
-                print("❌ download incomplete")
-                all_present = False
-                continue
-            actual = _os.path.getsize(dest)
-            if actual < int(expected_approx * 0.9):
-                print(f"⚠️  truncated ({actual} bytes)")
-                all_present = False
-            else:
-                print("✅")
-        except Exception as e:
-            print(f"❌ {e}")
+        if _FANCY:
+            _log_only(f"· {fname}  downloading (~{_fmt_bytes(expected_approx)})…")
+        else:
+            _row("info", fname, f"downloading (~{_fmt_bytes(expected_approx)})…", nw=nw)
+        ok, msg = _download_file(_opener, url, dest, expected_approx, nw)
+        if ok:
+            _row("ok", fname, f"downloaded  {msg}", nw=nw)
+        else:
+            _row("bad", fname, "download failed", nw=nw)
+            _sub(msg, C_ERR)
             all_present = False
 
-    print()
     if all_present:
-        print("  ✅ bge-m3 ONNX model ready")
+        _row("ok", "bge-m3 ONNX model", "ready", nw=nw)
         return True, None
-    else:
-        print("  ⚠️  some files failed to download (vector search may not work)")
-        return False, "incomplete download"
+    _row("warn", "bge-m3 ONNX model", "incomplete — vector search may not work", nw=nw)
+    return False, "incomplete download"
 
 
-def main():
-    print()
-    print("=" * 50)
-    print("  Alcove Dependency Installer")
-    print("=" * 50)
-    print()
-    print(f"  Python: {sys.version.split()[0]} ({platform.machine()})")
-    print(f"  Path:   {sys.executable}")
-    print()
+def main(fix_scripts=False):
+    _init_ui()
+    _print_header()
 
-    already_installed = []
     to_install = []           # missing entirely
     to_correct_version = []   # installed but wrong pinned version
-    results = []
-    failures = []             # (pip_name, required) tuples for the summary
+    failures = []             # (display_name, required, pip_spec) for the summary
     skipped_optional = []     # native optionals skipped by the Windows preflight
+    n_already = n_corrected = n_new = 0
+    model_ok = True
 
     # Phase 0: Remove packages that conflict with our current dependencies.
     # py-cord and discord.py both claim the `discord` namespace — having
@@ -661,22 +1199,34 @@ def main():
         if get_installed_version(pip_name) is not None:
             to_remove.append((pip_name, reason, _needs_ns_restore))
 
+    def _record_pycord(ok, action, spec):
+        nonlocal n_already, n_new
+        if not ok:
+            failures.append(("py-cord[voice] (PR #3159)", True, spec))
+        elif action == "present":
+            n_already += 1
+        else:
+            n_new += 1
+
+    pycord_handled = False
     if to_remove:
-        print("── Removing conflicting packages ──")
-        print()
+        _section("Removing conflicting packages")
         for pip_name, reason, _needs_ns_restore in to_remove:
-            print(f"  Removing {pip_name}... ", end="", flush=True)
             try:
-                result = subprocess.run(
-                    [sys.executable, "-m", "pip", "uninstall", "-y", pip_name],
-                    capture_output=True, text=True, timeout=60,
-                )
+                with _Working(pip_name, "uninstalling", nw=24):
+                    result = subprocess.run(
+                        [sys.executable, "-m", "pip", "uninstall", "-y", pip_name],
+                        capture_output=True, text=True, timeout=60,
+                    )
                 if result.returncode == 0:
-                    print(f"✅  ({reason})")
+                    _row("ok", pip_name, "removed", nw=24)
                 else:
-                    print(f"⚠️  uninstall returned non-zero (may need manual removal)")
+                    _row("warn", pip_name, "uninstall returned non-zero "
+                         "(may need manual removal)", nw=24)
+                    _log_only((result.stderr or result.stdout or "").strip())
             except Exception as e:
-                print(f"⚠️  {e}")
+                _row("warn", pip_name, str(e), nw=24)
+            _sub(reason, C_DIM)
         # Only force-reinstall py-cord when a removed conflict actually shared
         # the `discord/` namespace with it (discord.py / discord-ext-voice-recv).
         # Removing webrtcvad does NOT touch the `discord/` namespace, so it
@@ -685,9 +1235,12 @@ def main():
         # Routed through _ensure_pycord_fix() so a PR build (PR #3159) is left
         # intact rather than clobbered by a stock reinstall.
         if any(_needs_ns_restore for _, _, _needs_ns_restore in to_remove):
-            if not _ensure_pycord_fix(force_repair=True):
-                failures.append(("py-cord[voice] (PR #3159)", True))
-            print()
+            pycord_handled = True
+            ok, action = _ensure_pycord_fix(force_repair=True, nw=24)
+            _record_pycord(ok, action, "py-cord[voice]")
+
+    # Phase 1: Check what's installed (and at the correct version, when pinned)
+    _section("Checking installed packages")
 
     # Phase 0.5: Ensure pycord has the DAVE voice-receive fix (PR #3159).
     # If Phase 0 removed a namespace-sharing conflict, it already invoked
@@ -695,18 +1248,12 @@ def main():
     # force_repair — it's a no-op when the fix is already present (PR build
     # or a future merged release) and only installs the PR build when the
     # fix is absent. TEMPORARY — remove once pycord ships the fix.
-    if not (to_remove and any(n for _, _, n in to_remove)):
-        print("── Ensuring pycord DAVE voice-receive fix (PR #3159) ──")
-        print()
-        if not _ensure_pycord_fix(force_repair=False):
-            failures.append(("py-cord[voice] (PR #3159)", True))
-        print()
+    if not pycord_handled:
+        ok, action = _ensure_pycord_fix(force_repair=False)
+        _record_pycord(ok, action, _PYCORD_PR_SPEC)
 
-    # Phase 1: Check what's installed (and at the correct version, when pinned)
-    print("── Checking installed packages ──")
-    print()
     for pip_name, import_name, description, required in DEPENDENCIES:
-        tag = "required" if required else "optional"
+        tag = _tag(required)
         pip_base, pinned_ver = parse_pin(pip_name)
 
         # pycord is handled by _ensure_pycord_fix above (PR #3159 tracking),
@@ -715,7 +1262,7 @@ def main():
             continue
 
         if not check_installed(import_name):
-            print(f"  ❌ {pip_name:<28} {description} [{tag}]")
+            _row("bad", pip_name, description, tag)
             to_install.append((pip_name, import_name, description, required))
             continue
 
@@ -725,83 +1272,56 @@ def main():
             if installed_ver is None:
                 # Importable but pip metadata can't find it — odd, but treat
                 # as "needs reinstall" to be safe.
-                print(f"  ⚠️  {pip_name:<28} {description} (version unverifiable — will reinstall)")
+                _row("warn", pip_name, "version unverifiable — will reinstall", tag)
                 to_correct_version.append(
                     (pip_name, import_name, description, required, "unknown", pinned_ver)
                 )
                 continue
             if installed_ver != pinned_ver:
-                print(
-                    f"  ⚠️  {pip_name:<28} {description} "
-                    f"(installed {installed_ver}, need {pinned_ver} — will downgrade/upgrade)"
-                )
+                _row("warn", pip_name,
+                     f"installed {installed_ver}, need {pinned_ver} — will fix", tag)
                 to_correct_version.append(
                     (pip_name, import_name, description, required, installed_ver, pinned_ver)
                 )
                 continue
             # Match — fall through to "already installed".
-            print(f"  ✅ {pip_name:<28} {description} (== {installed_ver})")
+            _row("ok", pip_name, f"{description} (== {installed_ver})", tag)
         else:
-            print(f"  ✅ {pip_name:<28} {description}")
-        already_installed.append(pip_name)
-
-    nothing_to_do = not to_install and not to_correct_version
-    if nothing_to_do:
-        print()
-        if not failures:
-            print("  All dependencies are already installed at the correct versions!")
-        # Still run post-install steps before returning.
-        if check_installed("chromadb"):
-            print()
-            print("── Pre-downloading bge-m3 ONNX embedding model ──")
-            print()
-            preload_chromadb_embeddings()
-        # If pycord PR failed in Phase 0/0.5, report it even on the early path.
-        if failures:
-            print()
-            print(f"  ❌ REQUIRED packages that failed to install:")
-            for name, _req in failures:
-                print(f"       - {name}")
-            print()
-            return 1
-        print()
-        return 0
+            _row("ok", pip_name, description, tag)
+        n_already += 1
 
     # Phase 2a: Force-reinstall mismatched pinned versions FIRST.
     # Doing these before fresh installs means a downgrade/upgrade of e.g. py-cord
     # is in place before any package that depends on it gets touched.
     if to_correct_version:
-        print()
-        print(f"── Correcting {len(to_correct_version)} pinned version(s) ──")
-        print()
+        _section(f"Correcting {len(to_correct_version)} pinned version(s)")
         for entry in to_correct_version:
             pip_name, import_name, description, required, old_ver, new_ver = entry
-            print(f"  {old_ver} → {new_ver}: {pip_name}... ", end="", flush=True)
-            success, output = install_package(pip_name, force_reinstall=True)
+            tag = _tag(required)
+            success, output = _pip(pip_name, f"{old_ver} → {new_ver}", pip_name,
+                                   force_reinstall=True)
             if success and check_installed(import_name):
                 # Confirm we actually moved to the pinned version.
                 pip_base, _ = parse_pin(pip_name)
                 actual = get_installed_version(pip_base)
                 if actual == new_ver:
-                    print("✅")
-                    results.append((pip_name, True, None))
+                    _row("ok", pip_name, f"{old_ver} → {new_ver}", tag)
+                    n_corrected += 1
                 else:
-                    print(f"⚠️  installed but version is {actual}, expected {new_ver}")
-                    results.append((pip_name, False, f"version mismatch after install: {actual}"))
-                    failures.append((pip_name, required))
+                    _row("warn", pip_name,
+                         f"installed, but version is {actual}, expected {new_ver}", tag)
+                    failures.append((pip_name, required, pip_name))
             else:
-                print("❌")
-                _print_pip_error_tail(output)
+                _row("bad", pip_name, "install failed", tag)
+                _print_pip_error_tail(output, pip_name)
                 _explain_pip_failure(pip_name, output)
-                results.append((pip_name, False, output))
-                failures.append((pip_name, required))
+                failures.append((pip_name, required, pip_name))
 
     # Phase 2b: Fresh-install missing packages.
     if to_install:
-        print()
-        print(f"── Installing {len(to_install)} missing package(s) ──")
-        print()
+        _section(f"Installing {len(to_install)} missing package(s)")
         for pip_name, import_name, description, required in to_install:
+            tag = _tag(required)
             # Windows preflight for native optional packages (e.g. webrtcvad-
             # wheels): skip the doomed source build when no prebuilt wheel
             # matches and the MSVC C++ toolset is missing. The preflight has
@@ -809,120 +1329,159 @@ def main():
             # this is NOT a failure — the bot runs without it.
             if (pip_name in _NATIVE_OPTIONAL
                     and _native_optional_preflight(pip_name) == "skip"):
-                print(f"  ⚠️  {pip_name} skipped — see the advisory above")
-                results.append((pip_name, False,
-                                "Skipped (optional): no prebuilt wheel and "
-                                "no MSVC C++ toolset on Windows"))
+                _row("warn", pip_name, "skipped — see the notice above", tag)
                 skipped_optional.append(pip_name)
                 continue
-            print(f"  Installing {pip_name}... ", end="", flush=True)
-            success, output = install_package(pip_name)
+            success, output = _pip(pip_name, "installing", pip_name)
             if success:
                 if check_installed(import_name):
-                    print("✅")
-                    results.append((pip_name, True, None))
+                    ver = get_installed_version(parse_pin(pip_name)[0])
+                    _row("ok", pip_name, f"installed {ver}" if ver else "installed", tag)
+                    n_new += 1
                 else:
-                    print("⚠️  installed but import failed")
-                    results.append((pip_name, False, "Package installed but cannot be imported"))
-                    failures.append((pip_name, required))
+                    _row("warn", pip_name, "installed but import failed", tag)
+                    failures.append((pip_name, required, pip_name))
             else:
-                print("❌")
-                _print_pip_error_tail(output, indent="           ")
+                _row("bad", pip_name, "install failed", tag)
+                _print_pip_error_tail(output, pip_name)
                 _explain_pip_failure(pip_name, output)
-                results.append((pip_name, False, output))
-                failures.append((pip_name, required))
+                failures.append((pip_name, required, pip_name))
 
     # Phase 2c: Pre-download ChromaDB embedding model.
-    # Runs after chromadb has been installed/corrected above, or if it was
-    # already present but other packages needed work.
+    # Runs whenever chromadb is importable — whether it was already present,
+    # just installed/corrected above, or other packages needed work.
     if check_installed("chromadb"):
-        print()
-        print("── Pre-downloading bge-m3 ONNX embedding model ──")
-        print()
-        preload_chromadb_embeddings()
+        _section("Embedding model (bge-m3 ONNX)")
+        model_ok, _msg = preload_chromadb_embeddings()
+
+    if fix_scripts:
+        _fix_command_scripts()
 
     # Phase 3: Summary
-    print()
-    print("=" * 50)
-    print("  Summary")
-    print("=" * 50)
-    print()
-    correction_names = {e[0] for e in to_correct_version}
-    install_names = {e[0] for e in to_install}
-    print(f"  Already correct:    {len(already_installed)}")
-    print(f"  Version-corrected:  {sum(1 for pn, ok, _ in results if ok and pn in correction_names)}")
-    print(f"  Newly installed:    {sum(1 for pn, ok, _ in results if ok and pn in install_names)}")
-    if skipped_optional:
-        print(f"  Skipped (optional): {len(skipped_optional)}  ({', '.join(skipped_optional)})")
-    if failures:
-        print(f"  Failed:             {len(failures)}")
-        print()
-        required_failures = [name for name, req in failures if req]
-        optional_failures = [name for name, req in failures if not req]
-        if required_failures:
-            print(f"  ❌ REQUIRED packages that failed to install:")
-            for name in required_failures:
-                print(f"       - {name}")
-            print()
-            print("     The bot will NOT start without these.")
-            print("     Try installing manually:")
-            print(f"       {sys.executable} -m pip install {' '.join(required_failures)}")
-        if optional_failures:
-            print(f"  ⚠️  Optional packages that failed to install:")
-            for name in optional_failures:
-                print(f"       - {name}")
-            print()
-            print("     The bot will still run but some features (e.g. voice)")
-            print("     may not work without these.")
-    else:
-        print()
-        if skipped_optional:
-            # Honest ending: something was skipped, so this was NOT a fully
-            # successful install — live voice will be unavailable until the
-            # user follows the advisory printed earlier in the run.
-            print("  ⚠️  Installation completed WITH WARNINGS:")
-            for name in skipped_optional:
-                print(f"       - {name} was NOT installed — live voice (!joinLive)")
-            print( "         will not work without it. See the advisory above for how")
-            print( "         to fix this (C++ Build Tools workload, or Python 3.13),")
-            print(f"         or the Alcove Upgrade Manual: {_DOC_URL}")
-        else:
-            print("  ✅ All dependencies are ready!")
+    required_failures = [f for f in failures if f[1]]
+    optional_failures = [f for f in failures if not f[1]]
+    lines = []
 
+    def stat(label, value):
+        lines.append(_s(label.ljust(20), C_DIM) + _s(str(value), C_NAME))
+
+    stat("Already correct", n_already)
+    stat("Version-corrected", n_corrected)
+    stat("Newly installed", n_new)
+    if skipped_optional:
+        stat("Skipped (optional)", len(skipped_optional))
+    if failures:
+        stat("Failed", len(failures))
+    lines.append("")
+
+    inner = _WIDTH - 4
+
+    def say(icon_kind, text, *codes, indent=""):
+        icon, code = _ICONS[icon_kind]
+        first = True
+        for ln in _wrap(text, inner - 2 - len(indent)):
+            lead = _s(icon, code, "1") + " " if first else "  "
+            lines.append(indent + lead + _s(ln, *codes))
+            first = False
+
+    def bullets(items):
+        for item in items:
+            lines.append("    " + _s("- " + _clip(item, inner - 6), C_DIM))
+
+    if required_failures:
+        say("bad", "REQUIRED packages that failed to install:", C_ERR, "1")
+        bullets([f[0] for f in required_failures])
+        lines.append("")
+        say("info", "The bot will NOT start without these. See the manual "
+            "install command below.")
+    if optional_failures:
+        if required_failures:
+            lines.append("")
+        say("warn", "Optional packages that failed to install:", C_WARN, "1")
+        bullets([f[0] for f in optional_failures])
+        lines.append("")
+        say("info", "The bot will still run but some features (e.g. voice) "
+            "may not work without these.")
+    if skipped_optional:
+        if failures:
+            lines.append("")
+        say("warn", "Installation completed WITH WARNINGS:", C_WARN, "1")
+        for name in skipped_optional:
+            say("info", f"{name} was NOT installed — live voice (!joinLive) "
+                "will not work without it.")
+        say("info", "See the notice above for how to fix this (C++ Build Tools "
+            "workload, or Python 3.13), or the Alcove Upgrade Manual: " + _DOC_URL)
+    if not model_ok:
+        if failures or skipped_optional:
+            lines.append("")
+        say("warn", "The bge-m3 embedding model is incomplete — vector search "
+            "may not work. Re-run this installer to resume the download.", C_WARN)
+    if not failures and not skipped_optional and model_ok:
+        if not (n_corrected or n_new):
+            say("ok", "All dependencies are already installed at the correct "
+                "versions!", C_OK, "1")
+        else:
+            say("ok", "All dependencies are ready!", C_OK, "1")
+
+    if required_failures:
+        border = C_ERR
+    elif failures or skipped_optional or not model_ok:
+        border = C_WARN
+    else:
+        border = C_OK
     print()
-    return 1 if any(req for _, req in failures) else 0
+    _box("Summary", lines, border)
+    if required_failures:
+        specs = " ".join(f'"{f[2]}"' for f in required_failures)
+        print()
+        print("  Try installing manually:")
+        print(f'    "{sys.executable}" -m pip install {specs}')
+    print()
+    return 1 if required_failures else 0
 
 
 def _fix_command_scripts():
     """Ensure *.command scripts are executable and unquarantined on macOS/Linux."""
-    script_dir = os.path.dirname(os.path.abspath(__file__))
-    if os.path.basename(script_dir) == "utils":
-        root_dir = os.path.dirname(script_dir)
-    else:
-        root_dir = script_dir
-
+    if os.name == "nt":
+        return
     import glob as _glob
     import stat as _stat
 
-    if os.name != "nt":
-        print()
-        print("── Fixing .command script permissions ──")
-        print()
-        for cmd_file in _glob.glob(os.path.join(root_dir, "*.command")):
-            os.chmod(cmd_file, _stat.S_IRWXU | _stat.S_IRGRP | _stat.S_IXGRP | _stat.S_IROTH | _stat.S_IXOTH)
-            print(f"  chmod 755  {os.path.basename(cmd_file)}")
-
+    files = sorted(_glob.glob(os.path.join(str(_PROJECT_ROOT), "*.command")))
+    if not files:
+        return
+    _section("Script permissions")
+    n_exec = n_unq = 0
+    for cmd_file in files:
+        try:
+            os.chmod(cmd_file, _stat.S_IRWXU | _stat.S_IRGRP | _stat.S_IXGRP
+                     | _stat.S_IROTH | _stat.S_IXOTH)
+            n_exec += 1
+        except OSError as e:
+            _row("warn", os.path.basename(cmd_file), f"chmod failed: {e}")
+        if sys.platform == "darwin":
+            try:
+                # Exit status is non-zero when the file simply has no
+                # quarantine attribute — that's fine, and its message is noise.
+                r = subprocess.run(["xattr", "-d", "com.apple.quarantine", cmd_file],
+                                   capture_output=True, text=True)
+                if r.returncode == 0:
+                    n_unq += 1
+            except Exception:
+                pass
+    _row("ok", ".command scripts", f"{n_exec} of {len(files)} set executable (755)")
     if sys.platform == "darwin":
-        if os.name == "nt":
-            print()
-            print("── Unquarantining .command scripts ──")
-            print()
-        for cmd_file in _glob.glob(os.path.join(root_dir, "*.command")):
-            subprocess.run(["xattr", "-d", "com.apple.quarantine", cmd_file], check=False)
-            print(f"  unquarantine  {os.path.basename(cmd_file)}")
+        _row("ok", "quarantine",
+             f"flag cleared on {n_unq} file(s)" if n_unq else "none flagged")
 
 
 if __name__ == "__main__":
-    rc = main()
-    _fix_command_scripts()
+    try:
+        rc = main(fix_scripts=True)
+    except KeyboardInterrupt:
+        print()
+        print(_s("  Interrupted by user — install aborted.", C_WARN))
+        rc = 130
+    finally:
+        _flush_log()
     sys.exit(rc)

@@ -13,6 +13,65 @@ import tempfile
 import discord
 
 
+async def _quiet_typing_exit(cm):
+    # Cancel a discord Typing context manager without letting cleanup
+    # errors escape (the indicator is cosmetic; a failure to stop it
+    # must never break the TTS path that owns it).
+    try:
+        await cm.__aexit__(None, None, None)
+    except Exception:
+        pass
+
+
+class TTSTypingIndicator:
+    # Keeps a Discord "typing..." indicator alive in a text channel while
+    # a spoken reply's TTS audio downloads and converts — the text reply
+    # has already been posted, so without this the channel looks idle for
+    # the seconds the voice model takes to synthesize.
+    #
+    # Used as an async context manager (`async with TTSTypingIndicator(ch):`),
+    # with an extra sync `stop()` handed to the playback-start callback
+    # (play_pcm_on_voice_client's on_play_start) so the indicator turns off
+    # the moment the audio actually starts playing rather than when the
+    # whole playback wait finishes. Failure/early-return paths stop it via
+    # the normal context exit. A None channel (programmatic callers)
+    # disables it entirely.
+
+    def __init__(self, channel):
+        self._channel = channel
+        self._cm = None
+
+    async def __aenter__(self):
+        if self._channel is None:
+            return self
+        try:
+            cm = self._channel.typing()
+            await cm.__aenter__()
+            self._cm = cm
+        except Exception as e:
+            # Cosmetic feature — never let a typing failure (missing
+            # permission, dead channel) break the voice reply itself.
+            print(f"⚠️ typing indicator failed to start: {e}")
+            self._cm = None
+        return self
+
+    def stop(self):
+        # Sync stop for the playback-start callback: null our reference
+        # first (idempotent — a later context exit becomes a no-op) and
+        # schedule the async CM teardown on the running event loop.
+        cm, self._cm = self._cm, None
+        if cm is not None:
+            try:
+                asyncio.get_running_loop().create_task(_quiet_typing_exit(cm))
+            except RuntimeError:
+                pass
+
+    async def __aexit__(self, *exc):
+        cm, self._cm = self._cm, None
+        if cm is not None:
+            await _quiet_typing_exit(cm)
+
+
 def mp3_to_pcm(mp3_bytes):
     with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp_in:
         tmp_in.write(mp3_bytes)
@@ -38,7 +97,7 @@ def mp3_to_pcm(mp3_bytes):
             os.unlink(tmp_out_path)
 
 
-async def play_pcm_on_voice_client(voice_client, wav_bytes, log_prefix=""):
+async def play_pcm_on_voice_client(voice_client, wav_bytes, log_prefix="", on_play_start=None):
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp.write(wav_bytes)
         tmp_path = tmp.name
@@ -65,6 +124,13 @@ async def play_pcm_on_voice_client(voice_client, wav_bytes, log_prefix=""):
                 pass
 
         voice_client.play(audio_source, after=_after_playing)
+        # Notify the caller of the exact moment playback actually started
+        # in Discord (used by live voice to anchor the tool-call delay).
+        if on_play_start is not None:
+            try:
+                on_play_start()
+            except Exception:
+                pass
         try:
             await asyncio.wait_for(done_event.wait(), timeout=300)
         except asyncio.TimeoutError:

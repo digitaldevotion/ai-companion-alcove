@@ -19,6 +19,7 @@ TARGETS = [
     ("databases",              True,  True),
     ("diag",                   True,  True),
     ("input",                  True,  True),
+    ("logs",                   True,  True),
     ("output",                 True,  True),
     (".claude",                True,  False),
     ("CLAUDE.md",              False, False),
@@ -37,6 +38,7 @@ PRESERVED_DATAFILE_SUBDIRS = {
     "3_context_history",
     "4_context_reference",
     "5_search_reference",
+    "6_reference_images",
 }
 
 NUMERIC_PREFIXED_SUBDIRS = {
@@ -45,6 +47,7 @@ NUMERIC_PREFIXED_SUBDIRS = {
     "3_context_history",
     "4_context_reference",
     "5_search_reference",
+    "6_reference_images",
 }
 
 
@@ -78,8 +81,9 @@ def main():
     print("  - Companion datafiles (contents of companion_datafiles/)")
     print("  - Diagnostics logs    (contents of diag/)")
     print("  - Input directory     (contents of input/)")
+    print("  - Runtime logs         (contents of logs/)")
     print("  - Output directory    (contents of output/)")
-    print("  - Test skill directories (skills/test-*)")
+    print("  - Test directories       (skills/test-*, skills/test_*, input_repo/test_*)")
     print("  - __pycache__ directories (everywhere in the tree)")
     print("  - __init__.py files    (everywhere in the tree)")
     print("  - .DS_Store files      (everywhere in the tree)")
@@ -114,7 +118,6 @@ def main():
                     print(f"  Skipping  {name}/  (already empty)")
                     continue
                 is_datafiles = (name == "companion_datafiles")
-                is_input = (name == "input")
                 if is_datafiles:
                     for entry in entries:
                         entry_path = os.path.join(path, entry)
@@ -137,18 +140,6 @@ def main():
                         elif os.path.isdir(entry_path):
                             shutil.rmtree(entry_path)
                             print(f"  Removed   {name}/{entry}/")
-                        else:
-                            os.remove(entry_path)
-                            print(f"  Removed   {name}/{entry}")
-                elif is_input:
-                    # Keep all subdirectories inside input/ (emptied), remove
-                    # loose files. This preserves the folder layout while
-                    # wiping generated/user content.
-                    for entry in entries:
-                        entry_path = os.path.join(path, entry)
-                        if os.path.isdir(entry_path):
-                            _empty_directory(entry_path)
-                            print(f"  Cleared   {name}/{entry}/*  (kept folder)")
                         else:
                             os.remove(entry_path)
                             print(f"  Removed   {name}/{entry}")
@@ -183,23 +174,28 @@ def main():
             else:
                 print(f"  Skipping  {name}  (not found)")
 
-    # skills/ — remove disposable "test-*" skill directories (e.g.
-    # test-spelunking). Real skills are left untouched.
-    skills_dir = os.path.join(root_dir, "skills")
-    if os.path.isdir(skills_dir):
+    # skills/ and input_repo/ — remove disposable test directories in
+    # their entirety (e.g. skills/test-spelunking, skills/test_spelunking,
+    # input_repo/test_widgets). Real skills and repo files are untouched.
+    for parent_name, prefixes in (
+        ("skills",     ("test-", "test_")),
+        ("input_repo", ("test_",)),
+    ):
+        parent_path = os.path.join(root_dir, parent_name)
+        if not os.path.isdir(parent_path):
+            print(f"  Skipping  {parent_name}/test*/  (no {parent_name}/ dir)")
+            continue
         removed_any = False
-        for entry in sorted(os.listdir(skills_dir)):
-            if not entry.startswith("test-"):
+        for entry in sorted(os.listdir(parent_path)):
+            if not entry.startswith(prefixes):
                 continue
-            entry_path = os.path.join(skills_dir, entry)
+            entry_path = os.path.join(parent_path, entry)
             if os.path.isdir(entry_path):
                 shutil.rmtree(entry_path)
-                print(f"  Removed   skills/{entry}/")
+                print(f"  Removed   {parent_name}/{entry}/")
                 removed_any = True
         if not removed_any:
-            print(f"  Skipping  skills/test-*/  (none found)")
-    else:
-        print(f"  Skipping  skills/test-*/  (no skills/ dir)")
+            print(f"  Skipping  {parent_name}/test*/  (none found)")
 
     for dirpath, dirnames, filenames in os.walk(root_dir, topdown=True):
         for dirname in dirnames:

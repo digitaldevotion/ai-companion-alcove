@@ -280,13 +280,13 @@ class LiveVoiceSession:
             and self.voice_client.is_connected()
         )
 
-    async def play_audio_bytes(self, mp3_bytes):
+    async def play_audio_bytes(self, mp3_bytes, on_play_start=None):
         if not self.is_active():
             return False
         wav_bytes = mp3_to_pcm(mp3_bytes)
         if wav_bytes is None:
             return False
-        return await play_pcm_on_voice_client(self.voice_client, wav_bytes, log_prefix="[livevoice] ")
+        return await play_pcm_on_voice_client(self.voice_client, wav_bytes, log_prefix="[livevoice] ", on_play_start=on_play_start)
 
     async def _handle_unexpected_disconnect(self):
         # The watchdog loops exit normally whenever is_active() goes False.

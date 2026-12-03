@@ -18,7 +18,8 @@ import aiohttp
 import config
 from . import debug as debug_mod
 from .database import get_db, get_channel_companion, get_channel_setting
-from .utils import msg_tokens, msg_content_bytes, update_token_calibration, HTTP_PIN
+from .utils import (msg_tokens, msg_content_bytes, update_token_calibration,
+                    HTTP_PIN, RESPONSE_TRUNCATED_MARKER)
 
 # ContentEncodingError is raised by aiohttp when a response body's
 # Content-Encoding (e.g. "br") cannot be decoded — normally prevented by
@@ -368,8 +369,8 @@ async def chat_completion(model, messages, temperature=None, max_tokens=0,
                     _debug_db, channel_key, "video_model", config.CURRENT_VIDEO_MODEL
                 ) or config.CURRENT_VIDEO_MODEL,
                 "voice_text_model": get_channel_setting(
-                    _debug_db, channel_key, "voice_text_model", config.CURRENT_VOICE_TEXT_MODEL
-                ) or config.CURRENT_VOICE_TEXT_MODEL,
+                    _debug_db, channel_key, "voice_text_model", config.VOICE_CURRENT_TEXT_MODEL
+                ) or config.VOICE_CURRENT_TEXT_MODEL,
                 "context_limit": context_limit_val,
                 "prompt_tokens": prompt_tokens_est,
                 "headroom_tokens": context_limit_val - prompt_tokens_est,
@@ -454,6 +455,19 @@ async def chat_completion(model, messages, temperature=None, max_tokens=0,
 
 # ── Convenience wrappers ─────────────────────────────────────────────────────
 
+def _mark_truncated(text, finish_reason):
+    """Append the truncation marker when the provider cut the reply short
+    (finish_reason == "length": the output hit its token cap mid-response).
+    The marker rides inside the returned content, so it automatically
+    reaches the Discord post, the DB-persisted history, and the model's own
+    view of its previous reply on later turns."""
+    if finish_reason == "length" and text:
+        print("⚠️ [provider] response truncated (finish_reason=length) — "
+              "appending truncation marker")
+        return text + RESPONSE_TRUNCATED_MARKER
+    return text
+
+
 async def chat_completion_text(model, messages, temperature=None,
                                 max_tokens=0, reasoning=None, top_k=None,
                                 channel_key=None, provider_lock=None,
@@ -510,7 +524,10 @@ async def chat_completion_text(model, messages, temperature=None,
     if content is None:
         if refusal:
             print(f"⚠️ [provider] model refused: {str(refusal)[:200]}")
-            return f"*Model refused: {str(refusal)[:300]}*"
+            # Must start with "*Error" so every persistence gate (history,
+            # anchor review, idle) skips writing the refusal into context —
+            # a moderation refusal is not a real assistant turn.
+            return f"*Error: model refused: {str(refusal)[:300]}*"
         hint = f" (finish_reason={finish_reason})" if finish_reason else ""
         print(f"⚠️ [provider] model returned no content{hint}")
         return (f"*Error: model returned no content{hint} — likely a "
@@ -524,13 +541,13 @@ async def chat_completion_text(model, messages, temperature=None,
         ]
         joined = "\n".join(p for p in text_parts if p).strip()
         if joined:
-            return joined
+            return _mark_truncated(joined, finish_reason)
         return ("*Error: model returned content blocks with no text. "
                 "The model may have emitted only non-text output.*")
 
     # Normal happy path.
     if isinstance(content, str):
-        return content
+        return _mark_truncated(content, finish_reason)
 
     # Anything else (int, dict, etc.) — preserve the debug info.
     return f"*Error: unexpected content type {type(content).__name__}*"
@@ -620,7 +637,10 @@ async def chat_completion_text_with_thinking(model, messages, temperature=None,
 
     if content is None:
         if refusal:
-            return f"*Model refused: {str(refusal)[:300]}*", None
+            # Must start with "*Error" so every persistence gate (history,
+            # anchor review, idle) skips writing the refusal into context —
+            # a moderation refusal is not a real assistant turn.
+            return f"*Error: model refused: {str(refusal)[:300]}*", None
         hint = f" (finish_reason={finish_reason})" if finish_reason else ""
         return (f"*Error: model returned no content{hint} — likely a "
                 f"content filter or empty response.*"), None
@@ -632,12 +652,12 @@ async def chat_completion_text_with_thinking(model, messages, temperature=None,
         ]
         joined = "\n".join(p for p in text_parts if p).strip()
         if joined:
-            return joined, thinking_text
+            return _mark_truncated(joined, finish_reason), thinking_text
         return ("*Error: model returned content blocks with no text. "
                 "The model may have emitted only non-text output.*"), None
 
     if isinstance(content, str):
-        return content, thinking_text
+        return _mark_truncated(content, finish_reason), thinking_text
 
     return f"*Error: unexpected content type {type(content).__name__}*", None
 
@@ -1052,22 +1072,48 @@ async def get_credits():
                         body = (await resp.text())[:120]
                         result["error"] = f"error {resp.status} — {body}"
         else:
-            # OpenRouter
+            # OpenRouter. /credits is ACCOUNT-wide: a spend-limited key
+            # (e.g. an e-gift key created with its own credit limit) would
+            # report the owner's whole-account totals. /key reports the
+            # KEY's own usage/limit_remaining — use it when the key has a
+            # per-key limit, and fall back to /credits (account-wide) for
+            # unlimited keys and on any /key failure.
             async with aiohttp.ClientSession(timeout=REQUEST_TIMEOUT) as session:
-                async with session.get(
-                    f"{_base_url()}/credits",
-                    headers=_auth_headers(),
-                ) as resp:
-                    if resp.status == 200:
-                        data = (await resp.json()).get("data", {}) or {}
-                        total = _safe_float(data.get("total_credits"))
-                        used = _safe_float(data.get("total_usage"))
-                        result["total"] = total
-                        result["used"] = used
-                        result["remaining"] = total - used
-                    else:
-                        body = (await resp.text())[:120]
-                        result["error"] = f"error {resp.status} — {body}"
+                key_data = None
+                try:
+                    async with session.get(
+                        f"{_base_url()}/key",
+                        headers=_auth_headers(),
+                    ) as resp:
+                        if resp.status == 200:
+                            key_data = (await resp.json()).get("data", {}) or {}
+                except Exception:
+                    key_data = None  # any /key hiccup → account-wide fallback
+                if key_data is not None and key_data.get("limit") is not None:
+                    # Key-scoped: this key has its own spend limit.
+                    total = _safe_float(key_data.get("limit"))
+                    used = _safe_float(key_data.get("usage"))
+                    result["total"] = total
+                    result["used"] = used
+                    result["remaining"] = _safe_float(
+                        key_data.get("limit_remaining"),
+                        max(total - used, 0.0),
+                    )
+                else:
+                    async with session.get(
+                        f"{_base_url()}/credits",
+                        headers=_auth_headers(),
+                    ) as resp:
+                        if resp.status == 200:
+                            data = (await resp.json()).get("data", {}) or {}
+                            total = _safe_float(data.get("total_credits"))
+                            used = _safe_float(data.get("total_usage"))
+                            result["total"] = total
+                            result["used"] = used
+                            result["remaining"] = total - used
+                        else:
+                            body = (await resp.text())[:120]
+                            result["error"] = f"error {resp.status} — {body}"
     except asyncio.TimeoutError:
         result["error"] = "request timed out"
     except _ContentEncodingError as e:

@@ -9,12 +9,9 @@ import asyncio
 import aiohttp
 import base64
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Tuple
-
-import discord
 
 import config
-from .voice import speech_to_text
+from .voice import speech_to_text, ElevenLabsError
 from .utils import safe_send, safe_send_chunked, HTTP_PIN
 
 
@@ -44,6 +41,61 @@ async def url_to_data_uri(url, timeout=30):
     except Exception as e:
         print(f"⚠️ url_to_data_uri failed for {url}: {e}")
         return None
+
+
+async def build_tool_result_content(tool_user_text, attached_image_urls, log_tag="tool"):
+    """Build the content for a user-role message carrying tool results.
+
+    Returns the plain string when there are no images; otherwise a content-block
+    list (text block first, then one image_url block per image that could be
+    fetched). A dead/expired image URL is skipped, never fatal.
+    """
+    if not attached_image_urls:
+        return tool_user_text
+
+    async def _to_data_uri(u):
+        # execute_readimage already returns data: URIs for local files;
+        # only HTTP(S) URLs need to be fetched and re-encoded.
+        return u if u.startswith("data:") else await url_to_data_uri(u)
+
+    results = await asyncio.gather(
+        *[_to_data_uri(u) for u in attached_image_urls],
+        return_exceptions=True,
+    )
+    blocks = [{"type": "text", "text": tool_user_text}]
+    for url, res in zip(attached_image_urls, results):
+        if isinstance(res, BaseException):
+            print(f"⚠️ [{log_tag}] image fetch failed for {url[:100]}: "
+                  f"{type(res).__name__}: {res}")
+        elif res:
+            blocks.append({"type": "image_url", "image_url": {"url": res}})
+    return blocks
+
+
+INPUT_IMAGES_INTRO = (
+    "[The following image(s) belong to the input stream data above, in the "
+    "order of its \"[image attached: ...]\" markers.]"
+)
+
+
+def build_input_stream_content(temp_text, image_uris):
+    """Content for the ephemeral INPUT_TEMP_DATA user turn.
+
+    image_uris: data URIs for this turn's input-stream images (keep images
+    first, then temp images). Returns the plain temp_text string when there
+    are no images (unchanged legacy shape); otherwise a content-block list:
+    the text (or INPUT_IMAGES_INTRO when only keep-mode images exist, since
+    their text is already in history), then one image_url block per image.
+    Images are never persisted — this content exists in the payload only.
+    """
+    if not image_uris:
+        return temp_text
+    blocks = [{"type": "text", "text": temp_text or INPUT_IMAGES_INTRO}]
+    if temp_text:
+        blocks[0]["text"] = f"{temp_text}\n{INPUT_IMAGES_INTRO}"
+    for uri in image_uris:
+        blocks.append({"type": "image_url", "image_url": {"url": uri}})
+    return blocks
 
 
 async def resolve_attachment_source(message, carry_prior_attachments,
@@ -105,8 +157,12 @@ async def process_attachments(attachment_source, message, carried_prior=False):
                         print(f"🎤 Transcribed: {transcription[:100]}")
                     else:
                         await safe_send(message.channel, "*Couldn't transcribe voice message.*")
+                except ElevenLabsError as e:
+                    print(f"⚠️ Voice STT failed: {e.detail or e}")
+                    await safe_send(message.channel, f"*🎙️ Transcription unavailable: {e.friendly}.*")
                 except Exception as e:
                     print(f"⚠️ Failed to transcribe voice message: {e}")
+                    await safe_send(message.channel, "*Couldn't transcribe voice message.*")
             else:
                 result.audio_attachments.append(a)
         elif a.content_type and a.content_type.startswith("text/"):

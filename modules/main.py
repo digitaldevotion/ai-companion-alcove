@@ -20,47 +20,53 @@ if os.name == "nt":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+if __name__ == "__main__" and sys.stdout is not None and not sys.stdout.isatty():
+    sys.stdout.reconfigure(line_buffering=True)
+
 import discord
 import aiohttp
 import asyncio
 import io
 import random
+import subprocess
 import traceback
 import time
 import os
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from . import provider
 from . import idle
+from . import purge
 from . import cron
 from . import state
 from .commands import handle_command
-from .companions import load_file_content
+from .companions import ensure_all_companion_structures
 from .llm_prompt_builder import (
     build_llm_main_prompt, build_trimmed_history_for_payload,
     compose_full_messages,
     retrim_history_for_tool_round,
-    get_ai_response,
-    get_image_response,
-    get_video_response,
     SystemBlockOversizedError,
+    CurrentTurnTooLargeError, check_current_turn_fits,
+    PayloadCannotFitError, _context_overflow_user_message,
 )
-from .utils import safe_send, safe_send_chunked, estimate_tokens, msg_tokens, strip_leading_bot_mention, build_channel_key
+from .utils import safe_send, safe_send_chunked, strip_leading_bot_mention, build_channel_key, local_now, build_voice_mode_tag
 from .database import (
     save_message, get_message_count,
     get_channel_setting, set_channel_setting, clear_channel_setting,
     list_channel_settings_by_prefix,
     get_db, get_channel_companion, touch_channel,
 )
-from .context import ChannelContext, resolve_channel_context, resolve_channel_context_by_key, check_gating
-from .attachments import resolve_attachment_source, process_attachments, build_combined_content, build_multimodal_user_content, url_to_data_uri
+from .context import resolve_channel_context, check_gating
+from .attachments import build_input_stream_content, resolve_attachment_source, process_attachments, build_combined_content, build_multimodal_user_content, url_to_data_uri
 from .search import inject_search_context
-from . import voice_live_viz
+from .prompt_sections import begin, end, item
+from . import input_streams
+from .input_streams import process_input_stream
 from .llm_loop import run_llm_loop
-from .directives import process_response
 from .history import save_history, flush_pending_saves
 from .voice_tts_handler import handle_tts
-from .voice import text_to_speech
+from .voice import text_to_speech, ElevenLabsError
+from .voice_utils import TTSTypingIndicator
 import config
 
 # Load opus for pycord voice support
@@ -108,11 +114,6 @@ if not discord.opus.is_loaded():
 # IDLE_NOTE_TRIGGER_*, LIVEVOICE_*, _reference_images_by_channel,
 # _bot_cooldown_by_channel, SOCIAL_MODE_COOLDOWN_MAX — all live in state.py now.
 
-# Re-export of the live-voice video image snapshot cap (source of truth is
-# state.py so other modules can read it without importing main). Referenced
-# at the snapshot injection site below via state.LIVEVOICE_VIZ_SNAPSHOTS_MAX.
-from .state import LIVEVOICE_VIZ_SNAPSHOTS_MAX
-
 # ============================================
 # DISCORD BOT
 # ============================================
@@ -120,6 +121,11 @@ intents = discord.Intents.default()
 intents.message_content = True
 client = discord.Client(intents=intents)
 db = get_db("default")
+
+# Boot sweep: ensure every registered companion has its full
+# companion_datafiles/<name>/ folder structure (1_* through 6_*) BEFORE the
+# on_ready vector-store init scans them. default is always created first.
+ensure_all_companion_structures()
 
 # Throttle consecutive <react> directives, scoped per channel.
 _consecutive_reacts_by_channel = defaultdict(int)
@@ -139,15 +145,12 @@ _arrival_hwm_by_channel = {}
 # Internal engine constants that may be promoted to config.py later.
 # ============================================
 
-# Embedding model used by the ChromaDB vector store. Changing this value
-# triggers an automatic full re-embed of all search reference files on next
-# boot (the existing collection is wiped and rebuilt). Switched from
-# onnx-miniLM-L6-v2 (256-token max sequence, English-biased, 384-dim) to
-# bge-m3-onnx (8192-token max sequence, 100+ languages incl. CJK, 1024-dim)
-# so chunks of ~2000 chars are no longer silently truncated at embedding
-# time. The model is downloaded by utils/install_deps.py to
-# ~/.cache/chroma/onnx_models/bge-m3/.
-SEARCH_REFERENCES_EMBEDDING_MODEL = "bge-m3-onnx"
+# Embedding model / pooling / chunking for the ChromaDB vector store are NOT
+# configured here any more: they live in the INDEX RECIPE at the top of
+# modules/vectors.py (_INDEX_RECIPE_* constants). The recipe is stamped into
+# each collection and compared on every init; any change to it triggers an
+# automatic wipe-and-rebuild of the affected store. The model files are
+# downloaded by utils/install_deps.py to ~/.cache/chroma/onnx_models/bge-m3/.
 
 # Context-limit cache tuning. _resolve_context_limit (context.py) persists
 # the per-channel computed context limit so idle/voice/non-message paths can
@@ -316,7 +319,7 @@ def _load_skills_context(warn_on_malformed=True):
 
         abs_path = str(path.resolve())
         i = len(parts) + 1
-        entry = f"\n\n## Skill {i}\n{yaml_body.strip()}\nFile: {abs_path}\n"
+        entry = f"\n\n{item(f'Skill {i}')}\n{yaml_body.strip()}\nFile: {abs_path}\n"
         parts.append(entry)
 
     if not parts:
@@ -324,8 +327,7 @@ def _load_skills_context(warn_on_malformed=True):
         return
 
     skills_context = (
-        "\n\n\n"
-        "# START OF SKILL DEFINITIONS\n"
+        f"\n\n{begin('SKILL DEFINITIONS')}\n"
         "- The following are installed skills. Each entry shows the skill's YAML description "
         "followed by the absolute path to its full instruction file.\n"
         "- When a user request matches a skill's description, load that skill's full "
@@ -336,13 +338,90 @@ def _load_skills_context(warn_on_malformed=True):
         "  Then follow the instructions in the loaded file to fulfill the user's request.\n"
         "- Skills are not available in autonomous contexts (idle/dream/note).\n"
         + "".join(parts)
-        + "\n# END OF SKILL DEFINITIONS\n"
+        + f"\n{end('SKILL DEFINITIONS')}\n"
     )
     state.SKILLS_CONTEXT = skills_context
 
 
 # Load skills at boot (warn on malformed; subsequent refresh calls won't warn)
 _load_skills_context(warn_on_malformed=True)
+
+
+# ============================================
+# INPUT START SCRIPTS LAUNCHER
+# At process start ONLY, scan input/<companion>/start.py and one level deeper
+# (input/<companion>/<subdir>/start.py — e.g. input/default/weather/start.py)
+# and launch each via the modules/input_watchdog.py supervisor subprocess.
+# The watchdog (not this process) owns the child lifecycle: it runs the script
+# with cwd set to the script's own directory, redirects its output to a
+# timestamped log in the project's logs/ directory (logs/input_<companion>_
+# [<agent>_]<timestamp>.log — swept daily by modules/purge.py), takes an
+# OS-managed exclusive lock on <script dir>/start.lock to suppress
+# duplicates across !restart (os.execv keeps this process's pid), and kills
+# the script if this process dies — including via SIGKILL or console-close
+# — via os.getppid() polling. Popen is fire-and-forget: on_ready returns
+# immediately and the bot stays responsive.
+# ============================================
+_PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _launch_input_start_scripts():
+    import pathlib
+    from datetime import datetime as _dt
+    input_dir = pathlib.Path(_PROJECT_ROOT) / "input"
+    watchdog = pathlib.Path(_PROJECT_ROOT) / "modules" / "input_watchdog.py"
+    if not input_dir.is_dir() or not watchdog.is_file():
+        return
+
+    start_scripts = []
+    # Level 1: input/<companion>/start.py
+    for comp_dir in sorted(input_dir.iterdir()):
+        if not comp_dir.is_dir() or comp_dir.name.startswith("."):
+            continue
+        if (comp_dir / "start.py").is_file():
+            start_scripts.append((comp_dir / "start.py").resolve())
+        # Level 2: input/<companion>/<subdir>/start.py
+        for sub_dir in sorted(comp_dir.iterdir()):
+            if not sub_dir.is_dir() or sub_dir.name.startswith("."):
+                continue
+            if (sub_dir / "start.py").is_file():
+                start_scripts.append((sub_dir / "start.py").resolve())
+
+    if not start_scripts:
+        print("🔎 No input start.py scripts found (scanned input/<companion>/ and one subdir level)")
+        return
+
+    # Per-run log files live in logs/ so the daily purge can sweep them by
+    # age (LOG_RETENTION_DAYS) like every other log. Name shape:
+    #   input_<companion>_<timestamp>.log              (level-1 scripts)
+    #   input_<companion>_<agent>_<timestamp>.log      (input agents)
+    logs_dir = pathlib.Path(_PROJECT_ROOT) / "logs"
+    try:
+        logs_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"⚠️ Could not create logs dir ({e}) — input script logs disabled")
+        logs_dir = None
+    stamp = _dt.now().strftime("%Y%m%d_%H%M%S")
+
+    print(f"🔎 Found {len(start_scripts)} input start.py script(s)")
+    for script_path in start_scripts:
+        print(f"🚀 Attempting to start input script: {script_path}")
+        if logs_dir is None:
+            continue
+        try:
+            rel_parts = script_path.relative_to(input_dir).parts
+            stem = "_".join(rel_parts[:-1])  # <companion> or <companion>_<agent>
+            log_path = logs_dir / f"input_{stem}_{stamp}.log"
+        except ValueError:
+            log_path = logs_dir / f"input_{stamp}.log"
+        try:
+            subprocess.Popen(
+                [sys.executable, "-u", str(watchdog), sys.executable,
+                 str(script_path), str(log_path.resolve())],
+                stdout=None, stderr=None,  # watchdog's own console lines pass through
+            )
+        except Exception as e:
+            print(f"⚠️ Failed to launch input script watchdog for {script_path}: {e}")
 
 
 @client.event
@@ -353,6 +432,8 @@ async def on_ready():
 
     # Provide Discord client and default DB to the idle module
     idle.init(client, db)
+    # Client for the daily purge's orphan-channel discovery
+    purge.init(client)
 
     # Kick off the vector store build in the background (daemon thread).
     # The actual ONNX embedding work runs in a subprocess (own GIL), so
@@ -368,9 +449,15 @@ async def on_ready():
             idle.init_vector_store(db, state.SEARCH_REFERENCES_MODE, state.SEARCH_REFERENCES_CHUNK_SIZE)
         _threading.Thread(target=_boot_vector_init, daemon=True, name="vector-init-boot").start()
 
-    if not idle.prune_orphan_channels_task.is_running():
-        idle.prune_orphan_channels_task.start()
-        print("🧹 Daily channel prune task scheduled for 00:05")
+    if not purge.daily_purge_task.is_running():
+        purge.daily_purge_task.start()
+        print("🧹 Daily purge task scheduled for 00:05 "
+              f"(orphan channels: {getattr(config, 'PRUNE_MIN_AGE_DAYS', 180)}d, "
+              f"videos: {getattr(config, 'VIDEO_RETENTION_DAYS', 7)}d, "
+              f"images: {getattr(config, 'IMAGE_RETENTION_DAYS', 7)}d, "
+              f"diag: {getattr(config, 'DIAG_RETENTION_DAYS', 7)}d, "
+              f"events: {getattr(config, 'EVENT_RETENTION_DAYS', 7)}d, "
+              f"logs: {getattr(config, 'LOG_RETENTION_DAYS', 15)}d)")
     if not idle.idle_action_tick_task.is_running():
         idle.idle_action_tick_task.start()
         print(f"⏳ Idle action tick task started (idle: {config.IDLE_ACTION_TRIGGER_MINUTES} min, dream: {config.DREAM_STATE_TRIGGER_MINUTES} min)")
@@ -388,15 +475,27 @@ async def on_ready():
         cron.cron_tick_task.start()
         print("⏰ Cron tick task started (every 1 min)")
 
-    if not idle.cleanup_old_videos_task.is_running():
-        idle.cleanup_old_videos_task.start()
-        print(f"🧹 Video cleanup task started (retention: {getattr(config, 'VIDEO_RETENTION_DAYS', 7)} days)")
+    if not input_streams.urgent_input_tick_task.is_running():
+        input_streams.urgent_input_tick_task.start()
+        print(f"🚨 Urgent input tick task started (every {input_streams.URGENT_SCAN_SECONDS}s)")
 
     print()
     print("=" * 52)
     print("   Alcove is ready and listening for messages!")
     print("=" * 52)
     print()
+
+    # Launch input/<companion>/[subdir/]start.py watchers AFTER the ready
+    # banner. Process start ONLY (sentinel: never respawn on reconnect);
+    # watchdog subprocesses handle duplicates across !restart via lock.
+    if not getattr(on_ready, "_input_scripts_started", False):
+        on_ready._input_scripts_started = True
+        print()
+        try:
+            _launch_input_start_scripts()
+        except Exception as _is_err:
+            print(f"⚠️ Input start-script launch failed: {_is_err}")
+        print()
 
 @client.event
 async def on_disconnect():
@@ -467,7 +566,7 @@ async def on_message(message):
       if not gate.allowed:
           if gate.save_context:
               try:
-                  _now = datetime.now(tz=timezone.utc) + timedelta(hours=config.TIMEZONE_OFFSET)
+                  _now = local_now()
                   _ctx_ts = f"{_now.strftime('%I:%M %p').lstrip('0')} {_now.strftime('%A')} {_now.strftime('%B %d, %Y')}"
                   save_message(ctx.db, ctx.channel_name, "user",
                                f"{_ctx_ts}:{message.author.display_name}: {message.content.strip()}",
@@ -501,26 +600,7 @@ async def on_message(message):
       _reply_reference = None
 
       if cmd.startswith("!"):
-          handled = await handle_command(
-              message, cmd, content, ctx.channel_name, ctx.guild_name,
-              ctx.db, ctx.effective_memory, ctx.effective_anchors,
-              ctx.current_text_model,
-              ctx.current_voice_model, ctx.current_image_model,
-              ctx.current_video_model,
-              ctx.current_voice_id, ctx.current_context_limit,
-              ctx.current_reasoning_effort,
-              ctx.current_temperature, ctx.current_top_k,
-              build_llm_main_prompt=build_llm_main_prompt,
-              build_trimmed_history_for_payload=build_trimmed_history_for_payload,
-              compose_full_messages=compose_full_messages,
-              estimate_tokens=estimate_tokens,
-              msg_tokens=msg_tokens,
-              load_file_content=load_file_content,
-              get_image_response=get_image_response,
-              get_video_response=get_video_response,
-              auto_context_adjust=config.AUTO_CONTEXT_ADJUST,
-              client=client,
-          )
+          handled = await handle_command(message, content, ctx, client)
           if isinstance(handled, dict) and handled.get("action") == "regen":
               content = handled["prompt"]
               _regen_mode = True
@@ -584,11 +664,63 @@ async def on_message(message):
             ctx.db, ctx.channel_name, "last_media_discord_msg_id", None)
         attachment_source, _carried_prior = await resolve_attachment_source(
             message, _carry_prior_attachments, _media_discord_msg_id)
+        # Oversized-attachment guard: judge the current turn (system block +
+        # message text + every attachment's reported size) against the model's
+        # context limit as if ALL history were scrolled out. If it cannot fit,
+        # report to console + channel and abort BEFORE downloading anything,
+        # saving anything, or calling the model — instead of silently
+        # truncating the user's content later. The system block built here is
+        # reused for the real prompt below.
+        _pre_main_block = None
+        if attachment_source.attachments:
+            _pre_main_block, _ = build_llm_main_prompt(
+                ctx.db, ctx.channel_name, memory_enabled=ctx.effective_memory,
+                anchors_enabled=ctx.effective_anchors, social_mode=ctx.social_mode,
+                companion_name=ctx.active_companion)
+            try:
+                check_current_turn_fits(
+                    _pre_main_block, content, attachment_source.attachments,
+                    ctx.current_context_limit, channel_key=ctx.channel_name,
+                    is_voice_message=_is_voice_msg,
+                    skip_text_attachments=_carried_prior,
+                )
+            except CurrentTurnTooLargeError as _too_big:
+                print(f"🚫 [{ctx.channel_name}] {_too_big}")
+                try:
+                    await safe_send_chunked(message.channel, _too_big.format_user_message())
+                except Exception:
+                    pass
+                # We stamped the arrival high-water mark above but will never
+                # run inference — hand it back so an older in-flight message
+                # is not falsely treated as superseded by this aborted one.
+                _hwm_now = _arrival_hwm_by_channel.get(ctx.channel_name)
+                if _hwm_now is not None and _hwm_now[0] == _my_arrival_seq:
+                    if _prior_hwm is not None:
+                        _arrival_hwm_by_channel[ctx.channel_name] = _prior_hwm
+                    else:
+                        _arrival_hwm_by_channel.pop(ctx.channel_name, None)
+                return
         att_result = await process_attachments(
             attachment_source, message, carried_prior=_carried_prior)
         if att_result.should_return:
             return
         combined_content = build_combined_content(content, att_result.voice_transcription, att_result.text_attachment_content)
+
+        # Voice message with nothing usable (STT failed/empty, no caption or
+        # other content): don't run inference on bare history. The user was
+        # already notified by process_attachments. Hand back the arrival
+        # high-water mark (same as the oversized-attachment guard above).
+        if (att_result.is_voice_message and not combined_content
+                and not (att_result.image_attachments or att_result.audio_attachments
+                         or att_result.video_attachments)):
+            print(f"⚠️ [{ctx.channel_name}] voice message produced no usable transcript — skipping inference")
+            _hwm_now = _arrival_hwm_by_channel.get(ctx.channel_name)
+            if _hwm_now is not None and _hwm_now[0] == _my_arrival_seq:
+                if _prior_hwm is not None:
+                    _arrival_hwm_by_channel[ctx.channel_name] = _prior_hwm
+                else:
+                    _arrival_hwm_by_channel.pop(ctx.channel_name, None)
+            return
 
         # --- Accumulate-until-activation mode (live voice text/image path) ---
         # When LIVE_VOICE_SEND_PHRASE is set and this message arrived in the
@@ -672,9 +804,35 @@ async def on_message(message):
         else:
             _marked_content = combined_content
 
-        if not has_image_or_voice and combined_content:
+        # INPUT_KEEP_DATA / INPUT_TEMP_DATA: harvest the per-turn input
+        # stream (input/<companion>/) ONCE, here — before the user-turn
+        # save below and before history assembly, so the keep text can be
+        # persisted ahead of the history load (its row id then sorts
+        # under the before_id cutoff, landing it in this turn's payload
+        # AND every future load). The temp text is stashed for the
+        # ephemeral append later in the typing() block. Empty strings
+        # (no events / no input dir / size violation) no-op both chunks;
+        # on a size violation the files were already moved to errors/.
+        # !noInputs channels skip the harvest entirely; eligible events
+        # are channel-filtered inside process_input_stream, with the
+        # companion's default input channel resolving <default> tags.
+        if get_channel_setting(ctx.db, ctx.channel_name, "inputs_enabled", "1") != "0":
+            _input_keep_data, _input_temp_data, _input_keep_images, _input_temp_images = await process_input_stream(
+                ctx.active_companion, ctx.channel_name,
+                get_channel_setting(ctx.db, "_global", "default_input_channel"))
+        else:
+            _input_keep_data, _input_temp_data, _input_keep_images, _input_temp_images = "", "", [], []
+        if _input_keep_data:
+            save_message(ctx.db, ctx.channel_name, "user", _input_keep_data, "system")
+
+        # B9: video attachments are NOT part of has_image_or_voice (that flag also
+        # drives the live-voice accumulate path), but a video turn is saved by the
+        # multimodal block below — so the plain-text early save must skip it too,
+        # otherwise a text+video message was stored twice.
+        _has_any_media = has_image_or_voice or bool(att_result.video_attachments)
+        if not _has_any_media and combined_content:
             if not (_regen_mode and not _regen_save_user):
-                if not (_regen_mode and (att_result.image_attachments or att_result.audio_attachments)):
+                if not (_regen_mode and (att_result.image_attachments or att_result.audio_attachments or att_result.video_attachments)):
                     _latest_user_msg_id = save_message(ctx.db, ctx.channel_name, "user", _marked_content, message.author.display_name)
             if not _regen_mode and not ctx.social_mode:
                 # Unconditional post-pause supersede gate — checked no matter
@@ -722,7 +880,12 @@ async def on_message(message):
         state.NEEDS_INFERENCE.pop(ctx.channel_name, None)
         async with message.channel.typing():
 
-          main_block, _ = build_llm_main_prompt(ctx.db, ctx.channel_name, memory_enabled=ctx.effective_memory, anchors_enabled=ctx.effective_anchors, social_mode=ctx.social_mode)
+          # Reuse the block built for the oversized-attachment guard when there
+          # was one (same inputs, moments apart); otherwise build it now.
+          main_block = _pre_main_block if _pre_main_block is not None else build_llm_main_prompt(
+              ctx.db, ctx.channel_name, memory_enabled=ctx.effective_memory,
+              anchors_enabled=ctx.effective_anchors, social_mode=ctx.social_mode,
+              companion_name=ctx.active_companion)[0]
           history = build_trimmed_history_for_payload(
               ctx.db, ctx.channel_name, main_block, context_limit=ctx.current_context_limit,
               channel_key=ctx.channel_name, model=ctx.current_text_model,
@@ -746,15 +909,33 @@ async def on_message(message):
                   _blocks.append({"type": "image_url", "image_url": {"url": _uri}})
               full_messages.append({"role": "user", "content": _blocks})
 
-          now = datetime.now(tz=timezone.utc) + timedelta(hours=config.TIMEZONE_OFFSET)
+          now = local_now()
           day_name = now.strftime("%A")
           time_str = now.strftime("%I:%M %p").lstrip("0")
           date_str = now.strftime("%B %d, %Y")
-          _mode_tag = ""
-          if _is_live_channel:
-              _mode_tag = "(live_voice_mode)"
-          elif att_result.is_voice_message:
-              _mode_tag = "(ptt_recorded_voice_mode)"
+          _mode_tag = build_voice_mode_tag(
+              "live" if _is_live_channel
+              else "ptt" if att_result.is_voice_message
+              else None,
+              channel_key=ctx.channel_name, db=ctx.db)
+
+          # INPUT_TEMP_DATA: raw data harvested by process_input_stream()
+          # earlier in this turn (before history assembly), appended as its
+          # own user turn AS-IS — the context_out file is already a finished
+          # prompt section (hedge line + per-group labeled fences built by
+          # build_context_output), so no wrapper is applied here. NEVER
+          # persisted to the messages table — it exists in this request's
+          # payload only; future turns re-read just the model's inference of
+          # it from saved history (same lifecycle semantics as the search
+          # block below). No-op when the input stream produced nothing.
+          if _input_temp_data or _input_keep_images or _input_temp_images:
+              # Images (keep + temp) are ephemeral payload content only — never persisted.
+              full_messages.append({
+                  "role": "user", "content": build_input_stream_content(
+                      _input_temp_data, [*_input_keep_images, *_input_temp_images])
+              })
+
+          full_messages = await inject_search_context(full_messages, combined_content, ctx, state.SEARCH_REFERENCES_MODE)
 
           if _regen_mode and not _regen_save_user:
               pass
@@ -788,37 +969,29 @@ async def on_message(message):
                   )
               else:
                   if combined_content:
+                      if att_result.is_voice_message:
+                          # Push-to-talk: the clip was transcribed to text, so no
+                          # attachment reaches the multimodal branch above and the
+                          # early text save is skipped for voice messages — persist
+                          # the transcript here (plain, same as the text path).
+                          # History was already loaded above, so this row can't
+                          # duplicate into the current payload.
+                          save_message(ctx.db, ctx.channel_name, "user",
+                                       _marked_content, message.author.display_name)
                       full_messages.append({
                           "role": "user",
                           "content": f"({time_str} {day_name} {date_str}){_mode_tag}:{message.author.display_name}: {_marked_content}"
                       })
 
-          full_messages = await inject_search_context(full_messages, combined_content, ctx, state.SEARCH_REFERENCES_MODE)
-
-          # Inject accumulated video image snapshots (live voice only).
-          # Read fresh from input/viz/ each trigger: the most recent
-          # LIVEVOICE_VIZ_SNAPSHOTS_MAX *.txt files are flattened to one
-          # line each (CR/LF collapsed) and wrapped in a hedged block. This
-          # is ephemeral prompt context — NOT persisted to the messages
-          # table — mirroring the _acc_imgs pattern above. No-op outside
-          # live voice or when input/viz/ has no snapshot files.
-          if _is_live_channel:
-              _viz_block = voice_live_viz.build_snapshot_block(
-                  state.LIVEVOICE_VIZ_SNAPSHOTS_MAX)
-              if _viz_block:
-                  full_messages.append({
-                      "role": "user",
-                      "content": [{"type": "text", "text": _viz_block}]
-                  })
-
           # Pre-flight context enforcement. build_trimmed_history_for_payload
           # sized the history budget BEFORE the current user turn, search
-          # context, accumulated images, and viz blocks were appended — none
-          # of which were budgeted — and estimator drift can push even the
-          # trimmed history past the endpoint's real limit. Re-trim the FINAL
-          # assembled payload (FIFO over DB history + largest-message
-          # truncation safety net for oversized current-turn content) so the
-          # request can never leave here over the channel's context limit.
+          # context, INPUT_TEMP_DATA, and accumulated images were appended —
+          # none of which were budgeted — and estimator drift can push even
+          # the trimmed history past the endpoint's real limit. Re-trim the
+          # FINAL assembled payload (FIFO over DB history; ephemeral-content
+          # clipping safety net). If even that cannot fit the payload, the
+          # retrim raises PayloadCannotFitError rather than truncating the
+          # user's own content — handled below with a visible error.
           _pre_flight_idx = _history_end_idx
           _history_end_idx = retrim_history_for_tool_round(
               full_messages, _history_end_idx, ctx.current_context_limit,
@@ -913,6 +1086,18 @@ async def on_message(message):
               await safe_send_chunked(message.channel, e.format_user_message())
           except Exception:
               pass
+      except PayloadCannotFitError:
+          # The assembled payload (system + current turn + any injected
+          # context) exceeds the window even after trimming all history and
+          # all clippable ephemeral content. Nothing was sent and nothing
+          # further is saved — visible failure instead of truncating the
+          # user's own content.
+          print(f"🚫 [{ctx.channel_name}] Assembled payload cannot fit the model's "
+                f"context window even after trimming.")
+          try:
+              await safe_send_chunked(message.channel, _context_overflow_user_message())
+          except Exception:
+              pass
       except Exception as e:
           print(f"⚠️ Unexpected error in message handler: {e}")
           traceback.print_exc()
@@ -940,19 +1125,49 @@ async def on_message(message):
                            if llm_result.voice_text_parts
                            else llm_result.display_text)
           if _lv_tts_text:
-              try:
-                  _audio = await text_to_speech(_lv_tts_text, voice_id=llm_result.tts_voice_id)
-                  if _audio:
+              # The text reply was already posted above; show a "typing..."
+              # indicator in the channel while the TTS audio downloads and
+              # converts, turning off the moment playback starts.
+              async with TTSTypingIndicator(message.channel) as _lv_typing:
+                  try:
+                      _audio = await text_to_speech(_lv_tts_text, voice_id=llm_result.tts_voice_id, model=ctx.current_tts_model)
+                  except ElevenLabsError as _e:
+                      print(f"⚠️ [livevoice] Voice TTS failed: {_e.detail or _e}")
+
                       try:
-                          _file = discord.File(io.BytesIO(_audio), filename="response.mp3")
-                          await message.channel.send(file=_file)
-                      except Exception as _e:
-                          print(f"⚠️ [livevoice] TTS mp3 upload failed: {_e}")
-                      await _live.play_audio_bytes(_audio)
-              except Exception as _e:
-                  print(f"⚠️ [livevoice] TTS for text/image in live channel failed: {_e}")
+                          await message.channel.send(f"*🎙️ Voice unavailable: {_e.friendly}.*")
+                      except Exception:
+                          pass
+                  else:
+                      if _audio:
+                          try:
+                              _file = discord.File(io.BytesIO(_audio), filename="response.mp3")
+                              await message.channel.send(file=_file)
+                          except Exception as _e:
+                              print(f"⚠️ [livevoice] TTS mp3 upload failed: {_e}")
+                          # Reset before playback so only a barge-in during THIS
+                          # reply's audio is attributed to it.
+                          _live._was_interrupted = False
+                          await _live.play_audio_bytes(_audio, on_play_start=_lv_typing.stop)
+                          if _live._was_interrupted:
+                              # User spoke over this reply's audio (sink stopped
+                              # the player). Consume the flag and record it so the
+                              # model knows the audio may not have been fully heard
+                              # (parity with the spoken path's interrupted marker).
+                              _live._was_interrupted = False
+                              try:
+                                  _now = local_now()
+                                  _ts = (f"{_now.strftime('%I:%M %p').lstrip('0')} "
+                                         f"{_now.strftime('%A')} {_now.strftime('%B %d, %Y')}")
+                                  save_message(
+                                      ctx.db, ctx.channel_name, "system",
+                                      f"{_ts}: [Your previous response was interrupted during voice "
+                                      "playback — the user began speaking before you finished. "
+                                      "The user may not have heard the full response.]")
+                              except Exception as _e:
+                                  print(f"⚠️ [livevoice] failed to save interrupted marker: {_e}")
       else:
-          await handle_tts(_tts_text, _tts_voice_id, message)
+          await handle_tts(_tts_text, _tts_voice_id, message, tts_model=ctx.current_tts_model)
     finally:
       state.ON_MESSAGE_IN_FLIGHT.discard(ctx.channel_name)
 

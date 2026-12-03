@@ -10,27 +10,43 @@ import os
 import re
 import traceback
 
-from . import provider
 from . import state
 import config
-from .companions import load_file_content, get_companion_resolved_locations
-from .database import get_channel_companion
+from .companions import load_file_content, get_locations_for_companion
+from .llm_query import lightweight_model_query
+from .prompt_sections import wrap_search_context
 from .utils import estimate_tokens, msg_tokens, tokens_to_bytes
 
-LIGHTWEIGHT_LOGIC_MODEL = (
-    "~anthropic/claude-haiku-latest"
-    if provider.get_provider() == "openrouter"
-    else "anthropic/claude-haiku-latest"
-)
+
+# How long inject_search_context waits for an on-demand companion-switch
+# vector store init before skipping search for the current message. Stores
+# whose manifest is unchanged reopen in ~100ms (vectors.init_vector_store's
+# fast path); stores needing real embedding work keep building in the
+# background — later messages skip via state.SEARCH_INITIALIZING until the
+# build completes, then search works normally.
+VECTOR_SWITCH_INIT_TIMEOUT_SECONDS = 10
+
+# Cap applied to the keyword string extract_search_keywords returns. A long
+# prompt can legitimately yield a long keyword list; instead of discarding the
+# whole result (and skipping search), keep the first _MAX_KEYWORD_TERMS terms.
+# _MAX_KEYWORD_CHARS is a backstop for scripts written without spaces (CJK),
+# where a "term" can be an entire unspaced string.
+_MAX_KEYWORD_TERMS = 20
+_MAX_KEYWORD_CHARS = 300
+
+# In-flight on-demand switch inits, keyed by companion name. Holding strong
+# references keeps the shielded tasks alive across the await, and concurrent
+# prompts for the same companion join the existing task instead of piling
+# duplicate inits onto state._vector_init_lock.
+_switch_init_tasks = {}
 
 
-async def lightweight_model_query(query):
-    # Minimal query to the lightweight logic model — no system prompt, no memory, no history.
-    # Returns the model's response as a string.
-    return await provider.chat_completion_text(
-        LIGHTWEIGHT_LOGIC_MODEL,
-        [{"role": "user", "content": query}],
-    )
+def _switch_init_task_done(task):
+    # init_vector_store logs its own failures; consume any exception here so
+    # asyncio doesn't emit "Task exception was never retrieved" when the dict
+    # entry is later replaced by a retry.
+    if not task.cancelled():
+        task.exception()
 
 
 async def extract_search_keywords(prompt):
@@ -40,6 +56,7 @@ async def extract_search_keywords(prompt):
         - Include ONLY: proper nouns, specific entities, named places, key subjects, distinctive terms.
         - Exclude: common stop words, greetings, filler, pronouns, generic verbs.
         - Output: space-separated keywords only, no quotes, no explanation, no formatting.
+        - Use singular / base forms (e.g. "parrot" not "parrots"). Keep words in the language and script of the text (do not translate).
         - Examples: "Paris Observatory mountains telescope nebula" not "the and you we about"
         - If no high-value keywords exist, reply: NONE
 
@@ -65,9 +82,27 @@ async def extract_search_keywords(prompt):
             print(f"🔑 extract_search_keywords: no keywords found, skipping vector search")
             return None
 
-        if len(cleaned) > 150 or '\n' in cleaned or '**' in cleaned or '##' in cleaned:
-            print(f"🔑 extract_search_keywords: result too long or formatted, likely not keywords — skipping")
+        # Newlines / markdown markers mean the model wrote prose or a list
+        # instead of a keyword line — that is not usable as a query. Length
+        # alone is NOT a reason to reject (see _MAX_KEYWORD_TERMS above).
+        if '\n' in cleaned or '**' in cleaned or '##' in cleaned:
+            print(f"🔑 extract_search_keywords: result formatted (newline/markdown), likely not keywords — skipping")
             return None
+
+        terms = cleaned.split()
+        truncated = False
+        if len(terms) > _MAX_KEYWORD_TERMS:
+            terms = terms[:_MAX_KEYWORD_TERMS]
+            truncated = True
+        cleaned = " ".join(terms)
+        if len(cleaned) > _MAX_KEYWORD_CHARS:
+            cut = cleaned[:_MAX_KEYWORD_CHARS]
+            if " " in cut and cleaned[_MAX_KEYWORD_CHARS] != " ":
+                cut = cut.rsplit(" ", 1)[0]   # end on a whole term when possible
+            cleaned = cut
+            truncated = True
+        if truncated:
+            print(f"🔑 extract_search_keywords: result truncated to {len(cleaned.split())} term(s) / {len(cleaned)} chars")
 
         return cleaned
     except Exception as e:
@@ -281,28 +316,19 @@ def _calculate_search_budget(full_messages, context_limit, channel_key=None):
     return search_token_budget, budget_max_chars, used_tokens
 
 
-def _wrap_search_context(raw_results):
-    return (
-        "--- BEGIN SEARCH CONTEXT ---\n"
-        "The following search results may or may not provide additional "
-        "useful context. Use where needed/appropriate.\n\n"
-        f"{raw_results}"
-        "--- END SEARCH CONTEXT ---"
-    )
-
-
-def _inject_before_last_message(full_messages, content):
-    last_msg = full_messages.pop()
-    full_messages.append({"role": "user", "content": content})
-    full_messages.append(last_msg)
-
-
 async def inject_search_context(full_messages, combined_content, ctx, search_references_mode):
     if not ctx.channel_search_enabled:
         return full_messages
 
-    locs = get_companion_resolved_locations(ctx.db, ctx.channel_name)
-    active_companion = get_channel_companion(ctx.channel_name)
+    search_token_budget, budget_bytes, used_tokens = _calculate_search_budget(
+        full_messages, ctx.current_context_limit, channel_key=ctx.channel_name,
+    )
+    # search_vectors interprets a zero byte limit as unlimited.
+    if budget_bytes <= 0:
+        return full_messages
+
+    active_companion = ctx.active_companion
+    locs = get_locations_for_companion(active_companion)
 
     if search_references_mode == 2:
         from . import vectors
@@ -314,19 +340,51 @@ async def inject_search_context(full_messages, combined_content, ctx, search_ref
             print(f"🔎 vector_search skipped — vector store initializing")
             return full_messages
 
-        # If the active companion's vector store isn't loaded yet, kick off
-        # a background init (fire-and-forget) and skip search for this
-        # message. Subsequent messages skip via the SEARCH_INITIALIZING gate
-        # above until the build completes, then search works normally.
+        # If the active companion's vector store isn't loaded yet (the
+        # channel switched companions since the last init), initialize it
+        # now and WAIT (bounded) instead of skipping: an unchanged store
+        # reopens in ~100ms via vectors.init_vector_store's manifest fast
+        # path, so the first message after a companion switch gets real
+        # search results. If the store needs real embedding work, the wait
+        # gives up after VECTOR_SWITCH_INIT_TIMEOUT_SECONDS — the shielded
+        # init keeps building in the background and subsequent messages
+        # skip via the SEARCH_INITIALIZING gate above until it completes.
         if getattr(vectors, "_active_companion_name", None) != active_companion:
-            print(f"🔎 vector_search skipped — initializing vector store for "
-                  f"'{active_companion}' in background")
-            asyncio.create_task(asyncio.to_thread(
-                vectors.init_vector_store,
-                locs["SEARCH_REFERENCE_LOCATIONS"],
-                companion_name=active_companion,
-            ))
-            return full_messages
+            init_task = _switch_init_tasks.get(active_companion)
+            if init_task is None or init_task.done():
+                init_task = asyncio.create_task(asyncio.to_thread(
+                    vectors.init_vector_store,
+                    locs["SEARCH_REFERENCE_LOCATIONS"],
+                    chunk_size=state.SEARCH_REFERENCES_CHUNK_SIZE,
+                    companion_name=active_companion,
+                ))
+                init_task.add_done_callback(_switch_init_task_done)
+                _switch_init_tasks[active_companion] = init_task
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(init_task),
+                    timeout=VECTOR_SWITCH_INIT_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                # The init may have completed in the race window between
+                # the timer firing and this check — re-check before giving
+                # up so a finished switch still gets searched this message.
+                if getattr(vectors, "_active_companion_name", None) != active_companion:
+                    print(f"🔎 vector_search skipped — vector store for "
+                          f"'{active_companion}' still initializing after "
+                          f"{VECTOR_SWITCH_INIT_TIMEOUT_SECONDS}s; it continues "
+                          f"in background and search resumes once ready")
+                    return full_messages
+            except Exception as e:
+                print(f"🔎 vector_search skipped — vector store init for "
+                      f"'{active_companion}' failed: {e}")
+                return full_messages
+            if getattr(vectors, "_active_companion_name", None) != active_companion:
+                # Init returned without raising but the store didn't become
+                # active (init_vector_store's internal failure path) — skip.
+                print(f"🔎 vector_search skipped — vector store for "
+                      f"'{active_companion}' did not become active")
+                return full_messages
 
         if vectors.is_available():
             if config.SEARCH_REFERENCES_HIGH_CARDINALITY_ONLY:
@@ -348,12 +406,8 @@ async def inject_search_context(full_messages, combined_content, ctx, search_ref
                 return full_messages
 
             if vector_query is not None:
-                search_token_budget, budget_max_chars, used_tokens = _calculate_search_budget(
-                    full_messages, ctx.current_context_limit,
-                    channel_key=ctx.channel_name,
-                )
                 print(f"🔎 vector_search budget: {search_token_budget} tokens "
-                      f"(~{tokens_to_bytes(search_token_budget, channel_key=ctx.channel_name)} bytes) — context used "
+                      f"({budget_bytes} bytes after cap) — context used "
                       f"{used_tokens:,}/{ctx.current_context_limit:,}")
                 print(f"🔎 vector_search query: {vector_query[:80]}")
                 # Run off the event loop: search_vectors embeds the query
@@ -364,14 +418,18 @@ async def inject_search_context(full_messages, combined_content, ctx, search_ref
                     vectors.search_vectors,
                     vector_query,
                     max_results=0,
-                    max_chars=budget_max_chars,
+                    max_chars=budget_bytes,
                     maximize_context=config.MAXIMIZE_AVAILABLE_CONTEXT,
                     max_distance=config.SEARCH_REFERENCES_DISTANCE_THRESHOLD,
                     keyword_selectivity=config.SEARCH_REFERENCES_KEYWORD_SELECTIVITY,
+                    expected_companion=active_companion,
                 )
                 if search_results:
-                    search_block = _wrap_search_context(search_results)
-                    _inject_before_last_message(full_messages, search_block)
+                    search_block = wrap_search_context(search_results)
+                    # Plain append: the current user turn is appended AFTER
+                    # this call site (main.py keeps the turn as the payload's
+                    # last message by construction), so no splice is needed.
+                    full_messages.append({"role": "user", "content": search_block})
                     est_tokens = estimate_tokens(search_results)
                     print(f"🔎 hybrid_search: {collection_total} total in collection, "
                           f"{relevant_count} primary hits "
@@ -390,19 +448,16 @@ async def inject_search_context(full_messages, combined_content, ctx, search_ref
             print(f"🔎 semantic_search skipped: expand_search_terms returned "
               f"NO_QUESTION (no searchable question detected in prompt)")
         else:
-            search_token_budget, sem_max_buffer, used_tokens = _calculate_search_budget(
-                full_messages, ctx.current_context_limit,
-                channel_key=ctx.channel_name,
-            )
             print(f"🔎 semantic_search budget: {search_token_budget} tokens "
-                  f"(~{tokens_to_bytes(search_token_budget, channel_key=ctx.channel_name)} bytes) — context used "
+                  f"({budget_bytes} bytes after cap) — context used "
                   f"{used_tokens:,}/{ctx.current_context_limit:,}")
             search_results = semantic_search(
-                search_terms, locs["SEARCH_REFERENCE_LOCATIONS"], max_buffer=sem_max_buffer
+                search_terms, locs["SEARCH_REFERENCE_LOCATIONS"], max_buffer=budget_bytes
             )
             if search_results:
-                search_block = _wrap_search_context(search_results)
-                _inject_before_last_message(full_messages, search_block)
+                search_block = wrap_search_context(search_results)
+                # Plain append — see the note at the vector-path call site.
+                full_messages.append({"role": "user", "content": search_block})
                 print(f"🔎 semantic_search injected {len(search_block.encode('utf-8'))} "
                       f"bytes into prompt context")
             else:

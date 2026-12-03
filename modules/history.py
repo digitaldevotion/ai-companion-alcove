@@ -10,6 +10,13 @@ from .database import save_message
 
 
 def save_history(pending_saves, response_text, db, channel_name):
+    # Capture the assistant bodies queued for the flush up front — the
+    # flush below pops entries as it saves them. Used to detect when the
+    # final response_text was already queued (llm_loop's media-summary skip
+    # path records the initial response as a pending save) so it isn't
+    # persisted twice.
+    _queued_assistant_bodies = {body for _role, body, _name in pending_saves
+                                if _role == "assistant"}
     _i = 0
     while _i < len(pending_saves):
         _role, _body, _name = pending_saves[_i]
@@ -23,6 +30,11 @@ def save_history(pending_saves, response_text, db, channel_name):
         except Exception as _save_err:
             print(f"⚠️ save_history: save_message failed (item kept for flush): {_save_err}")
             _i += 1
+    if response_text in _queued_assistant_bodies:
+        # Already queued above and flushed by the while loop — nothing more
+        # to save. (If its save failed, the item was kept in pending_saves
+        # and flush_pending_saves will retry it later.)
+        return
     if not _is_error_response(response_text):
         try:
             save_message(db, channel_name, "assistant", response_text)

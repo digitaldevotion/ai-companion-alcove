@@ -1,0 +1,9 @@
+{
+  "name": "moonmist",
+  "description": "Moon phase awareness for your companion",
+  "note": "Location determined by IP address or you can set location below (e.g. 'Asheville, NC', 'Zurich', 'Northampton, united kingdom', '94110', etc.",
+  "max_recent_entries": 1,
+  "keep_in_session_history": true,
+  "interval_seconds": 43200,
+  "location": ""
+}

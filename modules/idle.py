@@ -1,28 +1,25 @@
 # ============================================
 # Alcove — idle.py
-# Background tasks, idle prompts, and live voice
+# Background tasks and idle prompts
 # Copyright (C) 2026 Robert Shea
 # This software is distributed as FREEWARE. Please refer to the readme.txt file for more information.
 # ============================================
 
 import asyncio
-import io
+import contextlib
+from dataclasses import dataclass
 import aiohttp
 import random
-import re
 import time
 import traceback
-from datetime import datetime, timedelta, timezone, time as dt_time
 from pathlib import Path
 
-import discord
 import discord.ext.tasks as tasks
 
-from . import provider
+from .tool_rounds import ToolRounds
 from . import state
 from .companions import (
-    get_companion_paths, _scan_dir_for_files,
-    get_companion_resolved_locations, load_file_content,
+    get_companion_resolved_locations, get_locations_for_companion,
 )
 from .llm_prompt_builder import (
     _is_error_response,
@@ -30,20 +27,20 @@ from .llm_prompt_builder import (
     _context_overflow_user_message,
     SystemBlockOversizedError,
     attempt_context_recovery,
+    PayloadCannotFitError,
     build_llm_main_prompt, build_trimmed_history_for_payload,
     compose_full_messages,
     get_ai_response, get_image_response, get_video_response,
     retrim_history_for_tool_round,
 )
-from .attachments import url_to_data_uri
-from .directives import process_response
-from .voice import voice_manager, text_to_speech, speech_to_text
-from .utils import safe_send, safe_send_chunked, build_channel_key, parse_channel_key, estimate_tokens, msg_tokens, tokens_to_bytes, HTTP_PIN
+from .attachments import build_input_stream_content
+from .directives import parse_directives, process_response
+from .utils import safe_send, safe_send_chunked, parse_channel_key, HTTP_PIN, local_now
 from .context import resolve_channel_context_by_key
+from .input_streams import process_input_stream
 from .database import (
-    save_message, get_message_count,
-    get_channel_setting, prune_orphan_channels,
-    get_db, get_channel_companion,
+    save_message, get_channel_setting,
+    get_db, get_channel_companion, companion_exists,
     get_global_var, set_global_var,
 )
 import config
@@ -73,7 +70,10 @@ def discover_companions():
         return ["default"]
     companions = []
     for p in databases_dir.iterdir():
-        if p.is_dir() and p.name != "registry":
+        # Only companions that actually exist in companion_datafiles
+        # (ignoring the secondaries folder); otherwise get_db() would
+        # re-materialize stale input/<name>/ dirs on every boot.
+        if p.is_dir() and p.name != "registry" and companion_exists(p.name):
             companions.append(p.name.lower())
     return companions if companions else ["default"]
 
@@ -275,11 +275,85 @@ async def _resolve_channel_by_key(channel_key):
 # ============================================
 # IDLE PROMPT RUNNER
 # ============================================
-async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=None):
+@dataclass
+class IdleRunResult:
+    """Outcome of _run_idle_prompt (see its docstring)."""
+    ok: bool
+    reason: str = ""
+    retryable: bool = False
+
+
+@contextlib.asynccontextmanager
+async def _typing_best_effort(channel, log_label, channel_key):
+    """Show Discord's "typing..." in `channel` for the duration of the block.
+
+    Best-effort: a failure to start it (missing permissions, API hiccup) is
+    logged and the block still runs. No-op when `channel` is None.
+    """
+    async with contextlib.AsyncExitStack() as stack:
+        if channel is not None:
+            try:
+                await stack.enter_async_context(channel.typing())
+            except Exception as e:
+                print(f"⚠️ {log_label}: could not start typing indicator in "
+                      f"'{channel_key}': {e}")
+        yield
+
+
+async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=None,
+                          notify_errors=True, save_prompt=False,
+                          default_input_channel_override=None):
+    """Run one autonomous prompt (see _run_idle_prompt_inner) with the Discord
+    "typing..." indicator shown in the target channel for the whole run, so it
+    is visible that the companion is working. Typing is best-effort: a failure
+    to start it (permissions, API hiccup) never blocks or fails the run."""
     target_channel = await _resolve_channel_by_key(channel_key)
+    async with _typing_best_effort(target_channel, log_label, channel_key):
+        return await _run_idle_prompt_inner(
+            channel_key, prompt_text, log_label, companion_name=companion_name,
+            notify_errors=notify_errors, save_prompt=save_prompt,
+            default_input_channel_override=default_input_channel_override,
+            _target_channel=target_channel)
+
+
+async def _run_idle_prompt_inner(channel_key, prompt_text, log_label, companion_name=None,
+                                 notify_errors=True, save_prompt=False,
+                                 default_input_channel_override=None,
+                                 _target_channel=None):
+    """Run one autonomous prompt (idle / dream / note / cron task) in a channel.
+
+    Returns an IdleRunResult. `ok` is False only when the run FAILED BEFORE ANY
+    SIDE EFFECT could happen (channel unresolved, system block too large,
+    context overflow that self-heal couldn't fix, or the first model reply was
+    an error). Failures in later tool rounds still report ok=True, because
+    retrying the whole prompt would repeat side effects that already ran.
+    `retryable` tells schedulers (cron) whether trying again could help.
+
+    notify_errors: when True (idle/dream/note ticks) failures are reported to
+    the channel as before. cron passes False and posts ONE notice itself once its
+    retry budget is spent, instead of one raw error per attempt.
+
+    save_prompt: when True (cron tasks), the prompt is persisted to the
+    messages table as a `user` row (name="system") BEFORE the LLM call, so
+    history records prompt → response in chronological order and future turns
+    see what triggered this one. Engine tick prompts (dream / idle action /
+    idle note) pass False (the default) — their recurring boilerplate would
+    bloat history without adding information. Accepted tradeoff: a run that
+    fails after the save leaves the prompt row without a response, and a cron
+    retry of an already-saved prompt duplicates the row (low harm).
+
+    default_input_channel_override: when set, replaces the companion's
+    _global default_input_channel setting for THIS run's input-stream harvest
+    only (used by the urgent-input tick so "<default>"-tagged events resolve
+    via the !defaultChannel fallback). Normal turns leave it None.
+
+    _target_channel: already-resolved channel from the _run_idle_prompt wrapper
+    (avoids a second resolve); resolved here when None.
+    """
+    target_channel = _target_channel or await _resolve_channel_by_key(channel_key)
     if target_channel is None:
         print(f"⚠️ {log_label}: could not resolve channel '{channel_key}'")
-        return
+        return IdleRunResult(False, f"could not resolve channel '{channel_key}'", True)
     # Consume the pending-turn flag: this inference runs over full channel
     # history and therefore subsumes any unprocessed turn(s).
     state.NEEDS_INFERENCE.pop(channel_key, None)
@@ -290,15 +364,14 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
         companion_name=companion_name,
     )
 
-    locs = get_companion_resolved_locations(ctx.db, channel_key)
-
     # Autonomous contexts (idle/dream/note) block `runcmd` for host safety —
     # the companion must not run arbitrary shell commands while no user is
     # present to approve. Tasks (task#/task_once#, via cron.py) are
     # user-configured and keep `runcmd` enabled. The flag is threaded into
     # build_llm_main_prompt (hides run_cmd.md from the tool spec) and
     # process_response (executor refuses any hallucinated <runcmd>).
-    _block_runcmd = log_label in ("dream_tick", "idle_action_tick", "idle_note_tick")
+    _block_runcmd = log_label in ("dream_tick", "idle_action_tick", "idle_note_tick",
+                                  "urgent_input_tick")
 
     # DESIGN NOTE — idle / dream / random-thought ticks deliberately
     # use the FULL main-prompt + full-history pipeline (same path as a
@@ -307,12 +380,36 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
     # companion's persona, knowledge, and the recent conversation, or it
     # produces hollow output disconnected from the relationship. The
     # per-tick cost of a full-context call is the price of that
-    # continuity. Random-thought instructions saved as `user`/`system`
-    # rows in the DB (further down in this function) are also
-    # intentional — they become part of the session record the
-    # companion reasons over. Do not replace with a context-stripped
+    # continuity. Prompt persistence is likewise deliberate: cron task
+    # prompts are saved as `user`/`system` rows in the DB (save_prompt=True
+    # — see the save site below), becoming part of the session record the
+    # companion reasons over, while engine tick prompts (dream / idle
+    # action / idle note) stay unpersisted so their recurring boilerplate
+    # never bloats history. (Random-thought instructions persist in
+    # _run_random_thought_prompt.) Do not replace with a context-stripped
     # path.
-    main_block, _ = build_llm_main_prompt(ctx.db, channel_key, memory_enabled=ctx.effective_memory, anchors_enabled=ctx.effective_anchors, social_mode=ctx.social_mode, block_runcmd=_block_runcmd)
+    # INPUT_KEEP_DATA / INPUT_TEMP_DATA: harvest the per-turn input stream
+    # (input/<companion>/) once, here — before history assembly, so the
+    # keep text is persisted ahead of the history load (this path has no
+    # before_id cutoff, so the new row simply arrives as the newest
+    # history entry) AND before every future load. The temp text is
+    # stashed for the ephemeral append below. Empty strings (no events /
+    # no input dir / size violation) no-op both chunks. !noInputs
+    # channels skip the harvest entirely; eligible events are
+    # channel-filtered inside process_input_stream, with the companion's
+    # default input channel resolving <default> tags.
+    if get_channel_setting(ctx.db, channel_key, "inputs_enabled", "1") != "0":
+        _input_keep_data, _input_temp_data, _input_keep_images, _input_temp_images = await process_input_stream(
+            ctx.active_companion, channel_key,
+            default_input_channel_override
+            or get_channel_setting(ctx.db, "_global", "default_input_channel"))
+    else:
+        _input_keep_data, _input_temp_data, _input_keep_images, _input_temp_images = "", "", [], []
+    if _input_keep_data:
+        save_message(ctx.db, channel_key, "user", _input_keep_data, "system")
+
+    main_block, _ = build_llm_main_prompt(ctx.db, channel_key, memory_enabled=ctx.effective_memory, anchors_enabled=ctx.effective_anchors, social_mode=ctx.social_mode, block_runcmd=_block_runcmd,
+                                          companion_name=ctx.active_companion)
     try:
         history = build_trimmed_history_for_payload(
             ctx.db, channel_key, main_block, context_limit=ctx.current_context_limit,
@@ -320,15 +417,30 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
         )
     except SystemBlockOversizedError as e:
         print(f"🚫 [{log_label}] {e}")
-        try:
-            await safe_send_chunked(target_channel, e.format_user_message())
-        except Exception:
-            pass
-        return
+        if notify_errors:
+            try:
+                await safe_send_chunked(target_channel, e.format_user_message())
+            except Exception:
+                pass
+        return IdleRunResult(False, "instructions + knowledge files are too large for the model's context window", False)
     full_messages = compose_full_messages(main_block, history)
     history_end_idx = len(history)
 
-    now = datetime.now(tz=timezone.utc) + timedelta(hours=config.TIMEZONE_OFFSET)
+    # INPUT_TEMP_DATA: raw data harvested by process_input_stream() above
+    # (before history assembly), appended as its own user turn AS-IS — the
+    # context_out file is already a finished prompt section (hedge line +
+    # per-group labeled fences), so no wrapper is applied. NEVER persisted
+    # to the messages table — future turns re-read only the model's
+    # inference of it from saved history. No-op when the input stream
+    # produced nothing.
+    if _input_temp_data or _input_keep_images or _input_temp_images:
+        # Images (keep + temp) are ephemeral payload content only — never persisted.
+        full_messages.append({
+            "role": "user", "content": build_input_stream_content(
+                _input_temp_data, [*_input_keep_images, *_input_temp_images])
+        })
+
+    now = local_now()
     day_name = now.strftime("%A")
     time_str = now.strftime("%I:%M %p").lstrip("0")
     date_str = now.strftime("%B %d, %Y")
@@ -344,14 +456,38 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
     # payload (FIFO over DB history) before the first inference call —
     # same pattern as the interactive text path in main.py.
     _pre_flight_idx = history_end_idx
-    history_end_idx = retrim_history_for_tool_round(
-        full_messages, history_end_idx, ctx.current_context_limit,
-        channel_key, ctx.current_text_model,
-    )
+    try:
+        history_end_idx = retrim_history_for_tool_round(
+            full_messages, history_end_idx, ctx.current_context_limit,
+            channel_key, ctx.current_text_model,
+        )
+    except PayloadCannotFitError:
+        # Nothing left to trim but user content — abort this autonomous run
+        # visibly (no side effects have run yet, so it is safe to retry).
+        print(f"🚫 [{log_label}] Assembled payload cannot fit the model's "
+              f"context window even after trimming.")
+        if notify_errors:
+            try:
+                await safe_send_chunked(target_channel, _context_overflow_user_message())
+            except Exception:
+                pass
+        return IdleRunResult(False, "prompt exceeded the model's context window", False)
     if history_end_idx < _pre_flight_idx:
         print(f"✂️ [{log_label}] Pre-flight context trim: dropped "
               f"{_pre_flight_idx - history_end_idx} history message(s) to fit "
               f"the {ctx.current_context_limit:,}-token limit")
+
+    # save_prompt=True (cron tasks): persist the autonomous prompt as a
+    # system-authored user turn BEFORE calling the LLM, so history records
+    # prompt → response in chronological order (mirrors the random-thought
+    # save in _run_random_thought_prompt). Placed after the pre-flight
+    # retrim so runs that abort before inference (channel unresolved,
+    # oversized system block, payload-cannot-fit — all returned above)
+    # leave no orphaned row. Accepted tradeoff: a run that fails after
+    # this save leaves the prompt row without a response, and a cron
+    # retry of an already-saved prompt duplicates the row (low harm).
+    if save_prompt:
+        save_message(ctx.db, channel_key, "user", prompt_text, "system")
 
     response_text, _ = await get_ai_response(
         full_messages, model=ctx.current_text_model, reasoning_effort=ctx.current_reasoning_effort,
@@ -381,11 +517,24 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
         if _is_context_overflow_error(response_text):
             print(f"🚫 [{log_label}] Context window still exceeded after "
                   f"self-heal: {response_text[:200]}")
-            try:
-                await safe_send_chunked(target_channel, _context_overflow_user_message())
-            except Exception:
-                pass
-            return
+            if notify_errors:
+                try:
+                    await safe_send_chunked(target_channel, _context_overflow_user_message())
+                except Exception:
+                    pass
+            return IdleRunResult(False, "prompt exceeded the model's context window", False)
+
+    # First-reply failure (provider error / rate limit / empty reply). Nothing has
+    # executed yet, so this run counts as FAILED and is safe to retry. Callers
+    # that post their own notice (cron) pass notify_errors=False and we stop here
+    # without echoing the raw error; others keep the old behaviour of letting the
+    # error text flow to the channel below.
+    _first_reply_error = _is_error_response(response_text)
+    _first_error_text = response_text if _first_reply_error else ""
+    if _first_reply_error:
+        print(f"⚠️ [{log_label}] first model reply was an error: {response_text[:200]}")
+        if not notify_errors:
+            return IdleRunResult(False, _first_error_text.strip().strip("*")[:300], True)
 
     async def channel_image_handler(prompt, reference_images=None):
         return await get_image_response(prompt, model=ctx.current_image_model, reference_images=reference_images, provider_lock=ctx.current_image_provider_lock)
@@ -393,7 +542,11 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
     async def channel_video_handler(prompt, reference_images=None, reference_videos=None, seconds=None):
         return await get_video_response(prompt, model=ctx.current_video_model, reference_images=reference_images, reference_videos=reference_videos, seconds=seconds, provider_lock=ctx.current_video_provider_lock)
 
-    display_text, runcmd_results, readweb_results, readimage_results, websearch_results, readskill_results, _, _, had_journal_write = await process_response(
+
+    # Videos delivered this turn (path -> mtime); suppresses duplicate re-attachments.
+    delivered_videos = {}
+
+    display_text, tool_results, _, _, had_journal_write, _ = await process_response(
         response_text, target_channel,
         image_handler=channel_image_handler, video_handler=channel_video_handler, db=ctx.db,
         active_companion=ctx.active_companion,
@@ -401,109 +554,41 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
         channel_name=channel_key,
         anchor_review_ctx=ctx,
         block_runcmd=_block_runcmd,
+        delivered_videos=delivered_videos,
     )
 
-    # --- Tool-chain follow-up loop (same pattern as on_message) ---
-    tool_round = 0
-    while (runcmd_results or readweb_results or readimage_results or websearch_results or readskill_results) and tool_round < config.MAX_TOOL_ROUNDS:
-        tool_round += 1
+    rounds = ToolRounds(full_messages, ctx, ctx.current_text_model, history_end_idx)
+    if tool_results and config.MAX_TOOL_ROUNDS > 0 and display_text:
+        await safe_send_chunked(target_channel, display_text)
+        display_text = ""
 
-        if tool_round == 1 and display_text:
-            await safe_send_chunked(target_channel, display_text)
-            display_text = ""
+    def record(reply, tool_text):
+        if not _is_error_response(reply):
+            save_message(ctx.db, channel_key, "assistant", reply)
+        save_message(ctx.db, channel_key, "user", tool_text, "system")
 
-        result_lines = []
-        prompt_tokens = sum(msg_tokens(m, channel_key=channel_key) for m in full_messages)
-        token_budget = ctx.current_context_limit - prompt_tokens
-        runcmd_cap = tokens_to_bytes(token_budget, channel_key=channel_key) if config.MAXIMIZE_AVAILABLE_CONTEXT else 16384
-        readweb_cap = tokens_to_bytes(token_budget, channel_key=channel_key) if config.MAXIMIZE_AVAILABLE_CONTEXT else 4000
-        websearch_cap = tokens_to_bytes(token_budget, channel_key=channel_key) if config.MAXIMIZE_AVAILABLE_CONTEXT else 4000
-        for r in runcmd_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            output = r["output"] if len(r["output"]) <= runcmd_cap else r["output"][:runcmd_cap] + "... (truncated)"
-            result_lines.append(f"$ {r['command']}\n[{status}]\n{output}")
-        for r in readweb_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            output = r["output"] if len(r["output"]) <= readweb_cap else r["output"][:readweb_cap] + "... (truncated)"
-            result_lines.append(f"🌐 {r['url']}\n[{status}]\n{output}")
-        for r in websearch_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            output = r["output"] if len(r["output"]) <= websearch_cap else r["output"][:websearch_cap] + "... (truncated)"
-            result_lines.append(f"🔍 {r['query']}\n[{status}]\n{output}")
-        attached_image_urls = []
-        for r in readimage_results:
-            if r["success"]:
-                result_lines.append(f"🖼️ {r['source']}\n[SUCCESS]\n(image attached below)")
-                attached_image_urls.append(r["image_url"])
-            else:
-                result_lines.append(f"🖼️ {r['source']}\n[FAILED]\n{r['error']}")
-        for r in readskill_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            result_lines.append(f"📖 {r['path']}\n[{status}]\n{r['output']}")
-        results_summary = "\n\n".join(result_lines)
-        tool_user_text = f"Tool responses:\n\n{results_summary}"
-
-        full_messages.append({"role": "assistant", "content": response_text})
-        if attached_image_urls:
-            async def _to_data_uri(u):
-                # execute_readimage already returns data: URIs for local files;
-                # only HTTP(S) URLs need to be fetched and re-encoded.
-                return u if u.startswith("data:") else await url_to_data_uri(u)
-            image_data_uris = await asyncio.gather(
-                *[_to_data_uri(u) for u in attached_image_urls]
-            )
-            image_data_uris = [d for d in image_data_uris if d]
-            tool_content_blocks = [{"type": "text", "text": tool_user_text}]
-            for data_uri in image_data_uris:
-                tool_content_blocks.append({
-                    "type": "image_url",
-                    "image_url": {"url": data_uri},
-                })
-            full_messages.append({"role": "user", "content": tool_content_blocks})
-        else:
-            full_messages.append({"role": "user", "content": tool_user_text})
-
-        if not _is_error_response(response_text):
-            save_message(ctx.db, channel_key, "assistant", response_text)
-        save_message(ctx.db, channel_key, "user", tool_user_text, "system")
-
-        # Re-trim DB history to make room for the appended tool output —
-        # parity with llm_loop's tool-round handling (idle's copy of this
-        # loop historically lacked the retrim, so tool output could push
-        # the payload past the context limit).
-        history_end_idx = retrim_history_for_tool_round(
-            full_messages, history_end_idx, ctx.current_context_limit,
-            channel_key, ctx.current_text_model,
-        )
-
-        print(f"🔁 [{log_label}] Round {tool_round}/{config.MAX_TOOL_ROUNDS}: "
-              f"sending tool output back to model for follow-up response...")
-        followup_text, _ = await get_ai_response(
+    async def follow_up(budget, summary):
+        nonlocal had_journal_write, display_text
+        reply, _ = await get_ai_response(
             full_messages, model=ctx.current_text_model, reasoning_effort=ctx.current_reasoning_effort,
-            temperature=ctx.current_temperature, top_k=ctx.current_top_k,
-            channel_key=channel_key,
-            provider_lock=ctx.current_text_provider_lock,
-            debug_enabled=ctx.debug_enabled,
+            temperature=ctx.current_temperature, top_k=ctx.current_top_k, channel_key=channel_key,
+            provider_lock=ctx.current_text_provider_lock, debug_enabled=ctx.debug_enabled,
         )
-
-        followup_display, runcmd_results, readweb_results, readimage_results, websearch_results, readskill_results, _, _, _ = await process_response(
-            followup_text, target_channel,
-            image_handler=channel_image_handler, video_handler=channel_video_handler, db=ctx.db,
-            active_companion=ctx.active_companion,
-            suppress_reacts=True,
-            send_func=safe_send,
-            channel_name=channel_key,
-            block_runcmd=_block_runcmd,
+        display, results, _, _, journal_write, _ = await process_response(
+            reply, target_channel, image_handler=channel_image_handler, video_handler=channel_video_handler,
+            db=ctx.db, active_companion=ctx.active_companion, suppress_reacts=True, send_func=safe_send,
+            channel_name=channel_key, block_runcmd=_block_runcmd, delivered_videos=delivered_videos,
+            anchor_review_ctx=ctx, execute_tools=not summary,
         )
-        if followup_display:
-            await safe_send_chunked(target_channel, followup_display)
-            display_text = ""
-        response_text = followup_text
+        had_journal_write |= journal_write
+        if display:
+            await safe_send_chunked(target_channel, display)
+        display_text = ""
+        return reply, results
 
-    if not _is_error_response(response_text):
+    response_text = await rounds.run(response_text, tool_results, record=record, follow_up=follow_up)
+    if not rounds.last_reply_recorded and not _is_error_response(response_text):
         save_message(ctx.db, channel_key, "assistant", response_text)
-    else:
-        print(f"⚠️ [{log_label}] Skipping DB save of error response: {response_text[:120]}")
 
     if display_text:
         await safe_send_chunked(target_channel, display_text)
@@ -548,7 +633,7 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
                 debug_enabled=ctx.debug_enabled,
             )
 
-            followup_display_text, _, _, _, _, _, _, _, dream_had_journal_write = await process_response(
+            followup_display_text, _, _, _, dream_had_journal_write, _ = await process_response(
                 followup_response, target_channel,
                 image_handler=channel_image_handler, video_handler=channel_video_handler, db=ctx.db,
                 active_companion=ctx.active_companion,
@@ -556,6 +641,7 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
                 channel_name=channel_key,
                 anchor_review_ctx=ctx,
                 block_runcmd=_block_runcmd,
+                delivered_videos=delivered_videos,
             )
 
             if not _is_error_response(followup_response):
@@ -576,6 +662,10 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
         except Exception as e:
             print(f"⚠️ Failed to generate follow-up dream image: {e}")
 
+    if _first_reply_error:
+        return IdleRunResult(False, _first_error_text.strip().strip("*")[:300], True)
+    return IdleRunResult(True, "", False)
+
 
 # ============================================
 # RANDOM THOUGHT PROMPT RUNNER
@@ -585,7 +675,18 @@ async def _run_idle_prompt(channel_key, prompt_text, log_label, companion_name=N
 # so it will not fire again until the next user-driven LLM response re-arms it.
 # ============================================
 async def _run_random_thought_prompt(channel_key, companion_name=None):
+    """Run one random-thought follow-up with the Discord "typing..." indicator
+    shown for the whole run (see _run_random_thought_prompt_inner)."""
     target_channel = await _resolve_channel_by_key(channel_key)
+    async with _typing_best_effort(target_channel, "random_thought", channel_key):
+        return await _run_random_thought_prompt_inner(
+            channel_key, companion_name=companion_name,
+            _target_channel=target_channel)
+
+
+async def _run_random_thought_prompt_inner(channel_key, companion_name=None,
+                                           _target_channel=None):
+    target_channel = _target_channel or await _resolve_channel_by_key(channel_key)
     if target_channel is None:
         print(f"⚠️ random_thought: could not resolve channel '{channel_key}'")
         return
@@ -622,7 +723,26 @@ async def _run_random_thought_prompt(channel_key, companion_name=None):
     # inference path. Like other autonomous contexts, `runcmd` is blocked
     # here (block_runcmd=True) — the companion is extending its own prior
     # reply and has no need for shell execution.
-    main_block, _ = build_llm_main_prompt(ctx.db, channel_key, memory_enabled=ctx.effective_memory, anchors_enabled=ctx.effective_anchors, social_mode=ctx.social_mode, block_runcmd=True)
+    # INPUT_KEEP_DATA / INPUT_TEMP_DATA: harvest the per-turn input stream
+    # (input/<companion>/) once, here — before history assembly, so the
+    # keep text is persisted ahead of the history load (no before_id
+    # cutoff on this path — the new row arrives as the newest history
+    # entry) AND before every future load. The temp text is stashed for
+    # the ephemeral append below. Empty strings no-op both chunks.
+    # !noInputs channels skip the harvest entirely; eligible events are
+    # channel-filtered inside process_input_stream, with the companion's
+    # default input channel resolving <default> tags.
+    if get_channel_setting(ctx.db, channel_key, "inputs_enabled", "1") != "0":
+        _input_keep_data, _input_temp_data, _input_keep_images, _input_temp_images = await process_input_stream(
+            ctx.active_companion, channel_key,
+            get_channel_setting(ctx.db, "_global", "default_input_channel"))
+    else:
+        _input_keep_data, _input_temp_data, _input_keep_images, _input_temp_images = "", "", [], []
+    if _input_keep_data:
+        save_message(ctx.db, channel_key, "user", _input_keep_data, "system")
+
+    main_block, _ = build_llm_main_prompt(ctx.db, channel_key, memory_enabled=ctx.effective_memory, anchors_enabled=ctx.effective_anchors, social_mode=ctx.social_mode, block_runcmd=True,
+                                          companion_name=ctx.active_companion)
     try:
         history = build_trimmed_history_for_payload(
             ctx.db, channel_key, main_block, context_limit=ctx.current_context_limit,
@@ -637,6 +757,20 @@ async def _run_random_thought_prompt(channel_key, companion_name=None):
         return
     full_messages = compose_full_messages(main_block, history)
 
+    # INPUT_TEMP_DATA: raw data harvested by process_input_stream() above
+    # (before history assembly), appended as its own user turn AS-IS — the
+    # context_out file is already a finished prompt section (hedge line +
+    # per-group labeled fences), so no wrapper is applied. NEVER persisted
+    # to the messages table — future turns re-read only the model's
+    # inference of it from saved history. No-op when the input stream
+    # produced nothing.
+    if _input_temp_data or _input_keep_images or _input_temp_images:
+        # Images (keep + temp) are ephemeral payload content only — never persisted.
+        full_messages.append({
+            "role": "user", "content": build_input_stream_content(
+                _input_temp_data, [*_input_keep_images, *_input_temp_images])
+        })
+
     max_words = getattr(state, "RANDOM_THOUGHT_MAX_WORDS", 300)
     instruction = ( 
         f"""Without acknowledging this instruction, add more to your last response by introducing either a new highly-relevant 
@@ -645,7 +779,7 @@ async def _run_random_thought_prompt(channel_key, companion_name=None):
         Keep it under {max_words} words. Do not announce that you are doing this — just weave it in naturally.s """
     )
 
-    now = datetime.now(tz=timezone.utc) + timedelta(hours=config.TIMEZONE_OFFSET)
+    now = local_now()
     day_name = now.strftime("%A")
     time_str = now.strftime("%I:%M %p").lstrip("0")
     date_str = now.strftime("%B %d, %Y")
@@ -659,10 +793,18 @@ async def _run_random_thought_prompt(channel_key, companion_name=None):
     # the instruction append above was never budgeted by the history trim.
     _rt_history_end_idx = len(history)
     _rt_pre_idx = _rt_history_end_idx
-    _rt_history_end_idx = retrim_history_for_tool_round(
-        full_messages, _rt_history_end_idx, ctx.current_context_limit,
-        channel_key, ctx.current_text_model,
-    )
+    try:
+        _rt_history_end_idx = retrim_history_for_tool_round(
+            full_messages, _rt_history_end_idx, ctx.current_context_limit,
+            channel_key, ctx.current_text_model,
+        )
+    except PayloadCannotFitError:
+        # Nothing left to trim but user content — skip this spontaneous
+        # thought visibly (console only, matching the random-thought
+        # overflow handler below) rather than truncating user content.
+        print(f"🚫 [random_thought] Assembled payload cannot fit the model's "
+              f"context window even after trimming — skipping thought")
+        return
     if _rt_history_end_idx < _rt_pre_idx:
         print(f"✂️ [random_thought] Pre-flight context trim: dropped "
               f"{_rt_pre_idx - _rt_history_end_idx} history message(s) to fit "
@@ -722,7 +864,18 @@ async def _run_random_thought_prompt(channel_key, companion_name=None):
     async def channel_video_handler(prompt, reference_images=None, reference_videos=None, seconds=None):
         return await get_video_response(prompt, model=ctx.current_video_model, reference_images=reference_images, reference_videos=reference_videos, seconds=seconds, provider_lock=ctx.current_video_provider_lock)
 
-    display_text, _, _, _, _, _, _, _, had_journal_write = await process_response(
+
+    # Videos delivered this turn (path -> mtime); suppresses duplicate re-attachments.
+    delivered_videos = {}
+
+    # Post the scene-break separator before process_response: with inline
+    # text flushing (the default), conversational text is posted during
+    # process_response itself (ahead of directive execution), so "***" must
+    # be sent up front to still precede the thought's text.
+    if any(seg["type"] == "text" for seg in parse_directives(response_text)):
+        await safe_send(target_channel, "***")
+
+    display_text, _, _, _, had_journal_write, inline_display_text = await process_response(
         response_text, target_channel,
         image_handler=channel_image_handler, video_handler=channel_video_handler, db=ctx.db,
         active_companion=ctx.active_companion,
@@ -730,6 +883,7 @@ async def _run_random_thought_prompt(channel_key, companion_name=None):
         channel_name=channel_key,
         anchor_review_ctx=ctx,
         block_runcmd=True,
+        delivered_videos=delivered_videos,
     )
 
     if not _is_error_response(response_text):
@@ -738,14 +892,16 @@ async def _run_random_thought_prompt(channel_key, companion_name=None):
         print(f"⚠️ [random_thought] Skipping DB save of error response: {response_text[:120]}")
 
     if display_text:
-        await safe_send(target_channel, "***")
         await safe_send_chunked(target_channel, display_text)
 
     # Speak the follow-up via TTS when the voice eligibility conditions
     # above were met. Uses the channel's configured ElevenLabs voice id.
-    if speak_voice and display_text:
+    # Directive-containing thoughts have their text in inline_display_text
+    # (already posted); pure-text thoughts have it in display_text.
+    _thought_text = inline_display_text or display_text
+    if speak_voice and _thought_text:
         from .voice_tts_handler import handle_tts
-        await handle_tts(display_text, ctx.current_voice_id, fallback_channel=target_channel)
+        await handle_tts(_thought_text, ctx.current_voice_id, fallback_channel=target_channel, tts_model=ctx.current_tts_model)
 
     if had_journal_write:
         from .anchor_review import run_anchor_review
@@ -759,516 +915,6 @@ async def _run_random_thought_prompt(channel_key, companion_name=None):
     # LLM response re-arms the counter.
     _disable_random_thought_counter(ctx.db)
     print(f"💡 random_thought: completed in '{channel_key}', counter disarmed (-1)")
-
-
-# ============================================
-# LIVE VOICE UTTERANCE HANDLER
-# ============================================
-async def process_live_voice_utterance(wav_bytes, member, channel_name, text_channel):
-    session = state.LIVE_VOICE_SESSION
-    if session is None or not session.is_active():
-        return
-
-    ctx = await resolve_channel_context_by_key(
-        channel_name, state.MEMORY_ENABLED, state.SEARCH_REFERENCES_MODE,
-    )
-    reset_idle_counters_for_companion(ctx.active_companion, source="live_voice")
-
-    # --- helpers shared across the first call and each tool-chain round ---
-
-    async def _save_interrupted_marker():
-        # Write the "[Your previous response was interrupted...]" system
-        # marker to the DB so the next turn's context reflects the barge-in.
-        try:
-            _now = datetime.now(tz=timezone.utc) + timedelta(hours=config.TIMEZONE_OFFSET)
-            _ts = (f"{_now.strftime('%I:%M %p').lstrip('0')} "
-                   f"{_now.strftime('%A')} {_now.strftime('%B %d, %Y')}")
-            save_message(ctx.db, channel_name, "system",
-                         f"{_ts}: [Your previous response was interrupted during voice "
-                         "playback — the user began speaking before you finished. "
-                         "The user may not have heard the full response.]")
-        except Exception as e:
-            print(f"⚠️ [livevoice] failed to save interrupted marker: {e}")
-
-    async def _save_followup_interrupted_marker():
-        try:
-            _now = datetime.now(tz=timezone.utc) + timedelta(hours=config.TIMEZONE_OFFSET)
-            _ts = (f"{_now.strftime('%I:%M %p').lstrip('0')} "
-                   f"{_now.strftime('%A')} {_now.strftime('%B %d, %Y')}")
-            save_message(ctx.db, channel_name, "system",
-                         f"{_ts}: [You were generating a follow-up response "
-                         "after executing tool calls when the user began speaking "
-                         "again. Your follow-up was not completed. Your prior "
-                         "response was delivered in full; the tool results above "
-                         "remain in context.]")
-        except Exception as e:
-            print(f"⚠️ [livevoice] failed to save followup interrupted marker: {e}")
-
-    async def _speak_and_play(text):
-        # Generate TTS for `text`, post the .mp3 to the text channel, and
-        # play it through the live session's voice client. Returns True if
-        # playback completed without barge-in (or TTS failed harmlessly),
-        # False if the user barged in during playback — signaling the caller
-        # to halt the tool-chain loop.
-        if not text or not session.is_active():
-            return True
-        try:
-            audio_bytes = await text_to_speech(text, voice_id=ctx.current_voice_id)
-            if not audio_bytes:
-                return True
-            try:
-                file = discord.File(io.BytesIO(audio_bytes), filename="response.mp3")
-                await text_channel.send(file=file)
-            except Exception as e:
-                print(f"⚠️ [livevoice] TTS mp3 upload failed: {e}")
-            await session.play_audio_bytes(audio_bytes)
-        except Exception as e:
-            print(f"⚠️ [livevoice] TTS/playback failed: {e}")
-            return True
-        # Check the playback-barge-in flag set by the sink (voice_live.py:473).
-        if getattr(session, "_was_interrupted", False):
-            session._was_interrupted = False
-            await _save_interrupted_marker()
-            return False
-        return True
-
-    # "Typing..." indicator spans STT + LLM inference so it's clear
-    # something is happening. Stops on completion, barge-in cancellation,
-    # or any early return (STT failure, empty transcript, LLM error).
-    async with text_channel.typing():
-        # pycord may hand us a bare discord.Object (with only .id) when
-        # SSRC→user mapping hasn't resolved yet. Try display_name/name first;
-        # if missing, resolve the full Member from the guild by id (cache
-        # first, API fallback) so multi-user sessions get real names too.
-        member_name = (getattr(member, "display_name", None)
-                       or getattr(member, "name", None))
-        if not member_name:
-            _uid = getattr(member, "id", None)
-            if _uid is not None:
-                try:
-                    resolved = await text_channel.guild.get_or_fetch(
-                        discord.Member, _uid, default=None,
-                    )
-                    member_name = getattr(resolved, "display_name", None)
-                except Exception:
-                    pass
-            if not member_name:
-                member_name = f"<user {_uid if _uid is not None else '?'}>"
-        # 1. Transcribe.
-        try:
-            transcript = await speech_to_text(wav_bytes, filename="livevoice.wav")
-        except Exception as e:
-            print(f"⚠️ [livevoice] STT failed: {e}")
-            return
-        transcript = (transcript or "").strip()
-        if not transcript:
-            return
-
-        print(f"🎙️ [livevoice] {member_name}: {transcript}")
-
-        # --- Accumulate-until-activation mode ------------------------------
-        # When LIVEVOICE_SEND_PHRASE is set, every utterance is saved to the
-        # DB as a normal user turn but inference is suppressed until an
-        # utterance contains the phrase (whole-word, case-insensitive). On
-        # trigger, the phrase is stripped from the transcript; if a remainder
-        # is left it's saved as the trigger turn, otherwise inference runs
-        # purely on the accumulated history. When unset, behavior is
-        # unchanged (immediate inference after every utterance).
-        _send_phrase = state.LIVEVOICE_SEND_PHRASE
-        transcript_msg = None
-        if _send_phrase:
-            _phrase_re = re.compile(r"\b" + re.escape(_send_phrase) + r"\b", re.IGNORECASE)
-            if _phrase_re.search(transcript):
-                # Trigger phrase detected — strip it and run inference on
-                # the accumulated history.
-                _stripped = re.sub(r"\s+", " ", _phrase_re.sub("", transcript)).strip()
-                print(f"[livevoice] SEND PHRASE triggered (voice) "
-                      f"stripped='{_stripped}'")
-                # Post the transcript line for what was actually said, plus
-                # divider (inference follows).
-                try:
-                    transcript_msg = await text_channel.send(
-                        f"🎙️ **{member_name}**: {transcript}")
-                    await text_channel.send("━━━━━━━━━━━━━━━━━━")
-                except Exception:
-                    pass
-                if _stripped:
-                    _latest_user_msg_id = save_message(
-                        ctx.db, channel_name, "user", _stripped, member_name,
-                    )
-                    transcript = _stripped
-                else:
-                    # Bare phrase — don't save a trigger turn; let the
-                    # history load pull everything accumulated so far.
-                    _latest_user_msg_id = None
-                    transcript = ""  # skip the turn-append below
-            else:
-                # No trigger phrase — accumulate as a normal user turn, no
-                # inference. Post the transcript line so the user sees it
-                # was captured; skip the divider (no response follows).
-                try:
-                    transcript_msg = await text_channel.send(
-                        f"🎙️ **{member_name}**: {transcript}")
-                except Exception:
-                    pass
-                save_message(ctx.db, channel_name, "user", transcript, member_name)
-                return
-        else:
-            # Normal mode: post transcript + divider, save, proceed to inference.
-            # Capture the transcript Message so it can be passed as user_message
-            # to process_response — this enables <react> directives to add emoji
-            # reactions to the user's transcript line, just like the text path.
-            try:
-                transcript_msg = await text_channel.send(
-                    f"🎙️ **{member_name}**: {transcript}")
-                await text_channel.send("━━━━━━━━━━━━━━━━━━")
-            except Exception:
-                pass
-            # Persist user turn. Pass member_name so the DB row carries the
-            # speaker's display name (parity with the text path at main.py:375),
-            # and capture the row id so the just-saved turn can be excluded from
-            # the history load below and re-appended with a timestamp prefix
-            # (parity with main.py:388-420).
-            _latest_user_msg_id = save_message(
-                ctx.db, channel_name, "user", transcript, member_name,
-            )
-
-        # Consume the pending-turn flag: this utterance inference (and its
-        # tool/follow-up rounds below) runs over full channel history and
-        # therefore subsumes any unprocessed turn(s).
-        state.NEEDS_INFERENCE.pop(channel_name, None)
-
-        # 4. Build prompt and call the voice model.
-        main_block, _ = build_llm_main_prompt(ctx.db, channel_name, memory_enabled=ctx.effective_memory, anchors_enabled=ctx.effective_anchors, social_mode=ctx.social_mode)
-        try:
-            history = build_trimmed_history_for_payload(
-                ctx.db, channel_name, main_block, context_limit=ctx.current_context_limit,
-                channel_key=channel_name, model=ctx.current_voice_model,
-                before_id=_latest_user_msg_id,
-            )
-        except SystemBlockOversizedError as e:
-            print(f"🚫 [livevoice] {e}")
-            try:
-                await safe_send_chunked(text_channel, e.format_user_message())
-            except Exception:
-                pass
-            return
-        full_messages = compose_full_messages(main_block, history)
-        # len(history), NOT len(full_messages): compose prepends the system
-        # block at index 0, so the trimmable-history boundary is the history
-        # length. Using len(full_messages) made the first appended
-        # current-turn message (accumulated images / the spoken transcript)
-        # eligible for FIFO trimming and misplaced the cache breakpoint.
-        history_end_idx = len(history)
-
-        # Inject accumulated images (accumulate-until-activation mode) as a
-        # separate user message BEFORE the trigger turn, so the model sees
-        # them in chronological order. Popped (consumed once) so subsequent
-        # triggers don't re-send the same batch. Handles the case where images
-        # were accumulated via text, then the trigger phrase is spoken via voice.
-        _acc_imgs = state._accumulated_images_by_channel.pop(channel_name, [])
-        if _acc_imgs:
-            _blocks = [{"type": "text", "text":
-                "[The following images were shared earlier in this session, "
-                "in chronological order. They correspond to the [image] tags "
-                "in the conversation history above.]"}]
-            for _uri in _acc_imgs:
-                _blocks.append({"type": "image_url", "image_url": {"url": _uri}})
-            full_messages.append({"role": "user", "content": _blocks})
-
-        # Append the current user turn with a timestamp prefix, mirroring
-        # the text path (main.py:393-420). The DB row holds the clean
-        # "DisplayName: transcript" form (rendered by get_recent_messages);
-        # the in-memory prompt append adds the timestamp the same way the
-        # text path does only for the turn being processed right now.
-        now = datetime.now(tz=timezone.utc) + timedelta(hours=config.TIMEZONE_OFFSET)
-        day_name = now.strftime("%A")
-        time_str = now.strftime("%I:%M %p").lstrip('0')
-        date_str = now.strftime("%B %d, %Y")
-        # In accumulate-trigger mode with a bare send phrase, transcript is
-        # set to "" — skip the turn-append so inference runs purely on the
-        # accumulated DB history (no empty user turn in the payload).
-        if transcript:
-            full_messages.append({
-                "role": "user",
-                "content": f"{time_str} {day_name} {date_str}:{member_name}: {transcript}"
-            })
-
-        # Image handler for <createimage> directives. Uses the channel's
-        # image model — independent of the voice/text model choice.
-        _ref_imgs = state._reference_images_by_channel.get(channel_name)
-        async def channel_image_handler(prompt, reference_images=None):
-            refs = reference_images if reference_images is not None else _ref_imgs
-            return await get_image_response(prompt, model=ctx.current_image_model, reference_images=refs, provider_lock=ctx.current_image_provider_lock)
-
-        _ref_vids = state._reference_videos_by_channel.get(channel_name)
-        async def channel_video_handler(prompt, reference_images=None, reference_videos=None, seconds=None):
-            refs_img = reference_images if reference_images is not None else _ref_imgs
-            refs_vid = reference_videos if reference_videos is not None else _ref_vids
-            return await get_video_response(prompt, model=ctx.current_video_model, reference_images=refs_img, reference_videos=refs_vid, seconds=seconds, provider_lock=ctx.current_video_provider_lock)
-
-        # 5. First inference call (cancellable by barge-in).
-        try:
-            inference_task = asyncio.create_task(get_ai_response(
-                full_messages,
-                model=ctx.current_voice_model,
-                reasoning_effort=ctx.current_reasoning_effort,
-                temperature=ctx.current_temperature,
-                top_k=ctx.current_top_k,
-                channel_key=channel_name,
-                provider_lock=ctx.current_voice_text_provider_lock,
-                debug_enabled=ctx.debug_enabled,
-            ))
-            session._inference_task = inference_task
-            response_text, _ = await inference_task
-        except asyncio.CancelledError:
-            print(f"[livevoice] inference aborted by barge-in")
-            return
-        except Exception as e:
-            print(f"⚠️ [livevoice] LLM call failed: {e}")
-            try:
-                await text_channel.send("*🎙️ (live voice) LLM error — try again.*")
-            except Exception:
-                pass
-            return
-        finally:
-            session._inference_task = None
-    if not response_text:
-        return
-
-    state.LAST_INTERACTION_CHANNEL = channel_name
-    bot_name = (_client.user.display_name
-                if _client is not None and getattr(_client, "user", None) is not None
-                else "Bot")
-
-    # 6. Parse + execute directives from the first response. This is the
-    #    same process_response call the text path uses (llm_loop.py:99),
-    #    enabling all directives (<runcmd>, <readweb>, <readimage>,
-    #    <createimage>, <output>, <react>, <autojournal>, etc.) in live
-    #    voice replies. transcript_msg is passed as user_message so <react>
-    #    can add emoji reactions to the transcript line.
-    prompt_tokens = sum(msg_tokens(m, channel_key=channel_name) for m in full_messages)
-    token_budget = ctx.current_context_limit - prompt_tokens
-
-    display_text, runcmd_results, readweb_results, readimage_results, websearch_results, readskill_results, had_react, _, had_journal_write = await process_response(
-        response_text, text_channel,
-        image_handler=channel_image_handler, video_handler=channel_video_handler, token_budget=token_budget,
-        db=ctx.db, user_message=transcript_msg, consecutive_reacts=0,
-        active_companion=ctx.active_companion, send_func=safe_send,
-        channel_name=channel_name, anchor_review_ctx=ctx,
-    )
-
-    if not _is_error_response(response_text):
-        save_message(ctx.db, channel_name, "assistant", response_text)
-
-    # Speak this round's display text immediately (per-round TTS). The
-    # text is also posted to the channel with a 🎙️ prefix, mirroring the
-    # original live-voice reply format. _speak_and_play returns False if
-    # playback was interrupted by barge-in, which halts the tool loop.
-    _playback_ok = True
-    if display_text:
-        try:
-            await safe_send_chunked(text_channel, f"🎙️ **{bot_name}**: {display_text}")
-        except Exception as e:
-            print(f"⚠️ [livevoice] failed to post text: {e}")
-        _playback_ok = await _speak_and_play(display_text)
-
-    # 7. Tool-chain follow-up loop (ported from llm_loop.py). Each round's
-    #    get_ai_response is cancellable by barge-in (session._inference_task
-    #    is reassigned per round). Tool output is fed back to the model for
-    #    a follow-up, which may itself contain more directives.
-    tool_round = 0
-    while _playback_ok and (runcmd_results or readweb_results or readimage_results or websearch_results or readskill_results) and tool_round < config.MAX_TOOL_ROUNDS:
-        tool_round += 1
-
-        # Recompute token budget each round — the prompt grows as tool
-        # output is appended, so the budget must shrink accordingly.
-        prompt_tokens = sum(msg_tokens(m, channel_key=channel_name) for m in full_messages)
-        token_budget = ctx.current_context_limit - prompt_tokens
-
-        result_lines = []
-        runcmd_cap = tokens_to_bytes(token_budget, channel_key=channel_name) if config.MAXIMIZE_AVAILABLE_CONTEXT else 16384
-        readweb_cap = tokens_to_bytes(token_budget, channel_key=channel_name) if config.MAXIMIZE_AVAILABLE_CONTEXT else 4000
-        websearch_cap = tokens_to_bytes(token_budget, channel_key=channel_name) if config.MAXIMIZE_AVAILABLE_CONTEXT else 4000
-        for r in runcmd_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            output = r["output"] if len(r["output"]) <= runcmd_cap else r["output"][:runcmd_cap] + "... (truncated)"
-            result_lines.append(f"$ {r['command']}\n[{status}]\n{output}")
-        for r in readweb_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            output = r["output"] if len(r["output"]) <= readweb_cap else r["output"][:readweb_cap] + "... (truncated)"
-            result_lines.append(f"🌐 {r['url']}\n[{status}]\n{output}")
-        for r in websearch_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            output = r["output"] if len(r["output"]) <= websearch_cap else r["output"][:websearch_cap] + "... (truncated)"
-            result_lines.append(f"🔍 {r['query']}\n[{status}]\n{output}")
-        attached_image_urls = []
-        for r in readimage_results:
-            if r["success"]:
-                result_lines.append(f"🖼️ {r['source']}\n[SUCCESS]\n(image attached below)")
-                attached_image_urls.append(r["image_url"])
-            else:
-                result_lines.append(f"🖼️ {r['source']}\n[FAILED]\n{r['error']}")
-        for r in readskill_results:
-            status = "SUCCESS" if r["success"] else "FAILED"
-            result_lines.append(f"📖 {r['path']}\n[{status}]\n{r['output']}")
-        results_summary = "\n\n".join(result_lines)
-        tool_user_text = f"Tool responses:\n\n{results_summary}"
-
-        full_messages.append({"role": "assistant", "content": response_text})
-        if attached_image_urls:
-            async def _to_data_uri(u):
-                # execute_readimage already returns data: URIs for local files;
-                # only HTTP(S) URLs need to be fetched and re-encoded.
-                return u if u.startswith("data:") else await url_to_data_uri(u)
-            image_data_uris = await asyncio.gather(
-                *[_to_data_uri(u) for u in attached_image_urls]
-            )
-            image_data_uris = [d for d in image_data_uris if d]
-            tool_content_blocks = [{"type": "text", "text": tool_user_text}]
-            for data_uri in image_data_uris:
-                tool_content_blocks.append({
-                    "type": "image_url",
-                    "image_url": {"url": data_uri},
-                })
-            full_messages.append({"role": "user", "content": tool_content_blocks})
-        else:
-            full_messages.append({"role": "user", "content": tool_user_text})
-
-        save_message(ctx.db, channel_name, "user", tool_user_text, "system")
-
-        history_end_idx = retrim_history_for_tool_round(
-            full_messages, history_end_idx,
-            ctx.current_context_limit, channel_name,
-            ctx.current_voice_model,
-        )
-
-        print(f"🔁 [livevoice] Round {tool_round}/{config.MAX_TOOL_ROUNDS}: "
-              f"sending tool output back to model for follow-up response...")
-        try:
-            inference_task = asyncio.create_task(get_ai_response(
-                full_messages,
-                model=ctx.current_voice_model,
-                reasoning_effort=ctx.current_reasoning_effort,
-                temperature=ctx.current_temperature,
-                top_k=ctx.current_top_k,
-                channel_key=channel_name,
-                provider_lock=ctx.current_voice_text_provider_lock,
-                debug_enabled=ctx.debug_enabled,
-            ))
-            session._inference_task = inference_task
-            response_text, _ = await inference_task
-        except asyncio.CancelledError:
-            print(f"[livevoice] inference aborted by barge-in (round {tool_round})")
-            await _save_followup_interrupted_marker()
-            return
-        except Exception as e:
-            print(f"⚠️ [livevoice] LLM call failed (round {tool_round}): {e}")
-            try:
-                await text_channel.send("*🎙️ (live voice) LLM error — try again.*")
-            except Exception:
-                pass
-            return
-        finally:
-            session._inference_task = None
-
-        if not _is_error_response(response_text):
-            save_message(ctx.db, channel_name, "assistant", response_text)
-
-        followup_display, runcmd_results, readweb_results, readimage_results, websearch_results, readskill_results, _, _, _ = await process_response(
-            response_text, text_channel,
-            image_handler=channel_image_handler, video_handler=channel_video_handler, token_budget=token_budget,
-            db=ctx.db, user_message=transcript_msg,
-            consecutive_reacts=0, suppress_reacts=True,
-            active_companion=ctx.active_companion, send_func=safe_send,
-            channel_name=channel_name,
-        )
-        if followup_display:
-            try:
-                await safe_send_chunked(text_channel, f"🎙️ **{bot_name}**: {followup_display}")
-            except Exception as e:
-                print(f"⚠️ [livevoice] failed to post text: {e}")
-            _playback_ok = await _speak_and_play(followup_display)
-
-    # 8. MAX_TOOL_ROUNDS hit → ask the model for a summary (ported from
-    #    llm_loop.py:205-253). The model is told it hit the limit and asked
-    #    to explain progress to the user; that summary is spoken via TTS.
-    if _playback_ok and tool_round >= config.MAX_TOOL_ROUNDS and (runcmd_results or readweb_results or readimage_results or websearch_results or readskill_results):
-        full_messages.append({"role": "assistant", "content": response_text})
-
-        limit_notice = (
-            f"Alcove Notice: Tool-call limit reached: you've used your "
-            f"{config.MAX_TOOL_ROUNDS} tool rounds for this request, and any tool directives in your last reply were not executed."
-            f"Please explain to your user that you've hit the tool round limit for this request, "
-            f"give them a concise update on what progress you've made so far and what you believe is left to do if they wish to continue (all they have to do is ask)."
-        )
-        full_messages.append({"role": "user", "content": limit_notice})
-        save_message(ctx.db, channel_name, "user", limit_notice, "system")
-
-        history_end_idx = retrim_history_for_tool_round(
-            full_messages, history_end_idx,
-            ctx.current_context_limit, channel_name,
-            ctx.current_voice_model,
-        )
-
-        prompt_tokens = sum(msg_tokens(m, channel_key=channel_name) for m in full_messages)
-        token_budget = ctx.current_context_limit - prompt_tokens
-        try:
-            inference_task = asyncio.create_task(get_ai_response(
-                full_messages, model=ctx.current_voice_model,
-                reasoning_effort=ctx.current_reasoning_effort,
-                temperature=ctx.current_temperature, top_k=ctx.current_top_k,
-                channel_key=channel_name,
-                provider_lock=ctx.current_voice_text_provider_lock,
-                debug_enabled=ctx.debug_enabled,
-            ))
-            session._inference_task = inference_task
-            response_text, _ = await inference_task
-        except asyncio.CancelledError:
-            print(f"[livevoice] summary call aborted by barge-in")
-            await _save_followup_interrupted_marker()
-            return
-        except Exception as e:
-            print(f"⚠️ [livevoice] summary LLM call failed: {e}")
-            return
-        finally:
-            session._inference_task = None
-
-        if not _is_error_response(response_text):
-            save_message(ctx.db, channel_name, "assistant", response_text)
-
-        summary_display, _, _, _, _, _, _, _, _ = await process_response(
-            response_text, text_channel,
-            image_handler=channel_image_handler, video_handler=channel_video_handler, token_budget=token_budget,
-            db=ctx.db, user_message=transcript_msg,
-            consecutive_reacts=0, suppress_reacts=True,
-            active_companion=ctx.active_companion, send_func=safe_send,
-            channel_name=channel_name,
-        )
-        if summary_display:
-            try:
-                await safe_send_chunked(text_channel, f"🎙️ **{bot_name}**: {summary_display}")
-            except Exception as e:
-                print(f"⚠️ [livevoice] failed to post text: {e}")
-            _playback_ok = await _speak_and_play(summary_display)
-
-    # 10. Fire the anchored-memory review AFTER the main response has been
-    #     saved to the DB, so the review turns are appended in correct
-    #     chronological order (parity with main.py:461-467).
-    if had_journal_write:
-        from .anchor_review import run_anchor_review
-        await run_anchor_review(
-            ctx, text_channel,
-            prior_response_text=response_text,
-            send_func=safe_send,
-        )
-
-    # 11. Random Thoughts: re-arm after a user-driven live-voice response.
-    if getattr(state, "RANDOM_THOUGHTS_ENABLED", False):
-        try:
-            _reset_random_thought_counter(ctx.db)
-        except Exception as _e:
-            print(f"⚠️ random-thought reset (livevoice) failed: {_e}")
 
 
 # ============================================
@@ -1295,8 +941,10 @@ async def auto_discover_paths_task():
                 if getattr(vectors, "_active_companion_name", None) is None or getattr(state, "SEARCH_INITIALIZING", False):
                     return
                 active_comp = getattr(vectors, "_active_companion_name", None) or "default"
-                paths = get_companion_paths(active_comp)
-                ref_files = _scan_dir_for_files(paths["SEARCH_REFERENCE_DIR"])
+                # Resolve through get_locations_for_companion so config.py
+                # overrides (SEARCH_REFERENCE_LOCATIONS) are honoured — a plain
+                # directory scan would drop chunks for out-of-directory files.
+                ref_files = get_locations_for_companion(active_comp)["SEARCH_REFERENCE_LOCATIONS"]
                 # Offload to a thread so this loop task doesn't block the
                 # event loop (and other Discord events) during embeddings.
                 # init_vector_store holds state._vector_init_lock, so this
@@ -1328,77 +976,17 @@ async def auto_discover_paths_task():
         traceback.print_exc()
 
 
-@tasks.loop(time=dt_time(hour=0, minute=5))
-async def prune_orphan_channels_task():
-    try:
-        live_names = set()
-        for guild in _client.guilds:
-            g = guild.name.lower()
-            for ch in guild.text_channels:
-                live_names.add(build_channel_key(g, ch.name))
-            for th in guild.threads:
-                live_names.add(build_channel_key(g, th.name))
-            # Voice and stage channels host text chat too — commands typed
-            # there (e.g. !voicetextmodel) key channel_settings under the
-            # voice-channel name, but guild.text_channels only returns
-            # TextChannel objects, so without this those keys look like
-            # orphans and get their settings pruned.
-            for ch in guild.voice_channels:
-                live_names.add(build_channel_key(g, ch.name))
-            for ch in guild.stage_channels:
-                live_names.add(build_channel_key(g, ch.name))
-
-        databases_dir = Path("databases")
-        if not databases_dir.is_dir():
-            return
-
-        companions = []
-        for p in databases_dir.iterdir():
-            if p.is_dir() and p.name != "registry":
-                companions.append(p.name.lower())
-
-        if not companions:
-            companions = ["default"]
-
-        for comp in companions:
-            comp_db = get_db(comp)
-            cursor = comp_db.cursor()
-            for table in ("messages", "channel_settings", "anchored_memories"):
-                cursor.execute(f"SELECT DISTINCT channel FROM {table} WHERE channel LIKE 'dm:::%' OR channel = '_global'")
-                for row in cursor.fetchall():
-                    live_names.add(row[0])
-
-        if not live_names:
-            print("🧹 prune_orphan_channels: no live channels found (skipping to avoid wiping DB)")
-            return
-
-        total_msg = 0
-        total_settings = 0
-        total_anchors = 0
-        total_crontab = 0
-        for comp in companions:
-            comp_db = get_db(comp)
-            msg_removed, settings_removed, anchors_removed, crontab_removed = prune_orphan_channels(comp_db, live_names)
-            total_msg += msg_removed
-            total_settings += settings_removed
-            total_anchors += anchors_removed
-            total_crontab += crontab_removed
-
-        print(
-            f"🧹 prune_orphan_channels: removed {total_msg} messages, "
-            f"{total_settings} channel settings, {total_anchors} anchored memories, "
-            f"{total_crontab} scheduled tasks "
-            f"across {len(companions)} companion database(s)"
-        )
-    except Exception as e:
-        print(f"⚠️ prune_orphan_channels failed: {e}")
+# NOTE: the retention purges that used to live here (the daily 00:05
+# prune_orphan_channels_task and the cleanup_old_videos/images/diag/
+# event_files_task loops) were consolidated into a single daily task in
+# modules/purge.py.
 
 
 @tasks.loop(minutes=1)
 async def idle_action_tick_task():
     try:
         companions = discover_companions()
-        now_local = datetime.now(tz=timezone.utc) + timedelta(hours=config.TIMEZONE_OFFSET)
+        now_local = local_now()
 
         for companion_name in companions:
             db = get_db(companion_name)
@@ -1622,28 +1210,3 @@ async def bot_cooldown_tick_task():
                 state._bot_to_bot_counter_by_channel[ch] = v - 1
     except Exception as e:
         print(f"⚠️ bot_cooldown_tick failed: {e}")
-
-
-@tasks.loop(hours=24)
-async def cleanup_old_videos_task():
-    """Delete videos in the output directory older than config.VIDEO_RETENTION_DAYS."""
-    try:
-        from .video_delivery import _resolve_video_dir
-        import time as _time
-        video_dir = _resolve_video_dir()
-        if not video_dir.is_dir():
-            return
-        retention_days = getattr(config, "VIDEO_RETENTION_DAYS", 7)
-        cutoff = _time.time() - (retention_days * 86400)
-        deleted = 0
-        for f in video_dir.iterdir():
-            if f.is_file() and f.suffix == ".mp4" and f.stat().st_mtime < cutoff:
-                try:
-                    f.unlink()
-                    deleted += 1
-                except Exception as e:
-                    print(f"⚠️ Could not delete {f}: {e}")
-        if deleted:
-            print(f"🧹 Cleaned up {deleted} video(s) older than {retention_days} days from {video_dir}")
-    except Exception as e:
-        print(f"⚠️ cleanup_old_videos_task failed: {e}")

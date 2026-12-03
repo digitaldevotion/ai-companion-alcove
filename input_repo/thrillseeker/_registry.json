@@ -1,0 +1,7 @@
+{
+  "name":"thrillseeker",
+  "description": "Little risky, high-arousal impulses and temptations for your companion",
+  "max_recent_entries": 1,
+  "keep_in_session_history": false,
+  "interval_seconds": 300
+}

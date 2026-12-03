@@ -24,8 +24,8 @@ All three install via prebuilt wheels with no native system dependencies, ensuri
 
 **YOU MUST perform all four steps in order. Do NOT skip any step. Do NOT collapse steps. Do NOT declare success until STEP 4 has executed.**
 
-1. **NEVER wrap SVG content in markdown code fences** (` ``` ` or ` ```svg ` or ` ```xml `). The `<output>` tool writes content verbatim — any fence characters become part of the file and produce invalid SVG. (The script strips fences defensively as a safety net, but you are still required to write raw SVG.)
-2. **ALWAYS use the `<output>` tool** to write the SVG file. Do not use a generic `<write>` tool or inline the SVG into the command.
+1. **NEVER wrap SVG content in markdown code fences** (` ``` ` or ` ```svg ` or ` ```xml `). The `<writefile>` tool writes content verbatim — any fence characters become part of the file and produce invalid SVG. (The script strips fences defensively as a safety net, but you are still required to write raw SVG.)
+2. **ALWAYS use the `<writefile>` tool** to write the SVG file. Do not use a generic `<write>` tool or inline the SVG into the command.
 3. **ALWAYS use the `<runcmd>` tool** to execute the render script. Do not run `python3` via a shell echo or heredoc.
 4. **ALWAYS parse the `IMAGE_PATH:` prefix** from the script's stdout before calling `<attachFileToChannel>`. Do not hard-code or guess the output path.
 5. **ALWAYS call `<attachFileToChannel>` as the final action.** Rendering the PNG is not sufficient — the user will not see the image until it is attached to the channel.
@@ -37,22 +37,22 @@ You MUST perform the following four steps in order. Each step lists its action, 
 
 ### STEP 1 — Write the SVG file
 
-Use the `<output>` tool to write the SVG content to a temporary file. Place the **raw** SVG markup directly between the `<output>` tags — **do NOT wrap it in markdown code fences**. A temp path such as `/tmp/svg_render/content.svg` is recommended.
+Use the `<writefile>` tool to write the SVG content to a temporary file. Place the **raw** SVG markup directly between the `<writefile>` tags — **do NOT wrap it in markdown code fences**. A temp path such as `/tmp/svg_render/content.svg` is recommended.
 
 Example call:
 
 ```
-<output path="/tmp/svg_render/content.svg">
+<writefile path="/tmp/svg_render/content.svg">
 <svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
   <rect x="10" y="10" width="180" height="180" fill="#12121e" stroke="#64b4ff" stroke-width="2"/>
   <text x="100" y="100" fill="#d2d2e6" font-family="Menlo" font-size="14" text-anchor="middle">Hello</text>
 </svg>
-</output>
+</writefile>
 ```
 
 **Expected output:** The file exists at the path you specified. No fence characters inside the file.
 
-**Common pitfall:** Wrapping the SVG in ` ```svg ` ... ` ``` ` out of habit. This is the #1 failure mode. The `<output>` tool is not a Markdown renderer — write raw markup only.
+**Common pitfall:** Wrapping the SVG in ` ```svg ` ... ` ``` ` out of habit. This is the #1 failure mode. The `<writefile>` tool is not a Markdown renderer — write raw markup only.
 
 ### STEP 2 — Execute the render script
 
@@ -97,7 +97,7 @@ Use the `<attachFileToChannel>` tool with the path parsed in STEP 3:
 - **Fences in the SVG file.** The LLM wraps the SVG in ` ```svg ` ... ` ``` `. The script's defensive stripper usually recovers, but you are still required to write raw SVG.
 - **Skipping STEP 4.** The LLM renders the PNG and declares success without attaching it to the channel. The user sees nothing.
 - **Inventing the image path.** The LLM assumes `/tmp/svg_render/svg_rendered.png` without parsing `IMAGE_PATH:` from stdout. Breaks when `--output` is used.
-- **Wrong tool for STEP 1.** The LLM uses a generic `<write>` tool or heredocs the SVG into the shell. Use `<output>` so the file is written verbatim.
+- **Wrong tool for STEP 1.** The LLM uses a generic `<write>` tool or heredocs the SVG into the shell. Use `<writefile>` so the file is written verbatim.
 
 ## Before Declaring Success
 
@@ -114,14 +114,14 @@ If any box is unchecked, you are not done.
 
 A complete end-to-end invocation:
 
-**Call 1 — `<output>`:**
+**Call 1 — `<writefile>`:**
 
 ```
-<output path="/tmp/svg_render/content.svg">
+<writefile path="/tmp/svg_render/content.svg">
 <svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
   <rect x="10" y="10" width="180" height="180" fill="#12121e" stroke="#64b4ff" stroke-width="2"/>
 </svg>
-</output>
+</writefile>
 ```
 
 **Call 2 — `<runcmd>`:**
