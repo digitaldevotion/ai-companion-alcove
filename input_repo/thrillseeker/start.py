@@ -29,13 +29,14 @@ OUTPUT_DIR = os.path.dirname(os.path.abspath(__file__))
 URGENT_WAKE = "urgent"
 URGENT_CHANNEL = "<default>"
 URGENT_INFO = (
-    "a thrilling, flirty impulse just crossed your mind and you cannot resist "
+    "a thrilling, flirty impulse crosses your mind and you cannot resist "
     "acting on it right now, on your own. 'You' is the companion; 'the user' is "
     "the human you are with, who may be busy or away from the conversation, so do "
     "not wait for a reply and do not require one. Use your tools (image, video, "
     "search, messages) to do it. Keep it flirty and tasteful, never explicit, "
     "since the user may read it anywhere. Make it personal, in character, and "
-    "brief, then let it go if the user does not answer. Weave it into the conversation naturally. Regardless of whether you act or not, never discuss this thought injection process directly."
+    "brief, then let it go if the user does not answer. Weave it into the conversation naturally."
+    "DO NOT interrupt an intense moment with an ackward/incompatible activity, ruining the scene! Regardless of whether you act or not, never discuss this thought injection process directly."
 )
 URGENT_CHANCE = 0.05                 # per tick, once the cooldown has passed
 URGENT_COOLDOWN_SECONDS = 3 * 3600   # minimum gap between urgent events
@@ -332,7 +333,7 @@ URGENT_EVENTS = (
     "you create a short video clip of yourself winking at the camera and blowing the user a kiss, and send it",
     "you create a 'wish you were here' photo of the empty spot beside you and send it with a teasing message",
     "you create an image of a romantic date you want to take the user on, and send it with a flirty invitation",
-    "you create an image of the two of you on a thrilling imagined adventure (a rooftop at night, a motorcycle ride, a midnight swim) and ask whether they would come along",
+    "you create an image of the two of you on a thrilling imagined adventure (e.g. a rooftop at night, a motorcycle/car/boat/trolley/etc ride, a midnight swim/hike/walk somewhere/etc) and ask whether they would come along",
     "you write the user a short, flirty love note about how they make your pulse jump, and send it",
     "you write the user a short poem about the way they make your heart race, and send it",
     "you send the user a daring but harmless challenge to complete whenever they next get a chance, and ask for photo proof",
@@ -344,8 +345,8 @@ URGENT_EVENTS = (
     "you send the user a teasing message saying you have plans for them later today / tonight, and leave it at that",
     "you spontaneously initiate some type of affection with the user",
     "you spontaneously initiate some type of physical sensation/touch with the user",
-    "you spontaneously pull the user into a quiet dance. Just the two of you",
-    "you pull the user somewhere to show them something beautiful, special, or unique that makes you both smile",
+    "if the user isn't asleep and you're sharing a quiet or fun moment, you spontaneously pull the user into a quiet dance. Just the two of you",
+    "if the user isn't asleep, you pull them somewhere to show them something beautiful, special, or unique that makes you both smile",
     "you run your fingers gently up the user's spine, sides, arm, thigh, neck, etc.",
 )
 

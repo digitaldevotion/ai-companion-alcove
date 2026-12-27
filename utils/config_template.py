@@ -29,7 +29,7 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "REPLACE_WITH_ELEVENLABS_AP
 
 # --- MODEL SETTINGS ---
 CURRENT_TEXT_MODEL = "z-ai/glm-5.3-flash"
-CURRENT_IMAGE_MODEL = "google/gemini-3.1-flash-image-preview"
+CURRENT_IMAGE_MODEL = "google/gemini-nano-banana-3"
 CURRENT_VIDEO_MODEL = "google/gemini-omni-1.2-flash"  # OpenRouter default. nanoGPT alternative: "google/gemini-omni-flash/v1.2".
 
 # Lightweight "logic" model for one-off background queries (modules/llm_query.py).
@@ -88,6 +88,8 @@ REASONING_LEVEL = "off"      # default reasoning effort. Accepts "off" | "minima
 MAX_CONTEXT_TOKENS = 200000  # Adjust per your most commonly used model. ~200K model limit, minus buffer for new message + response
 AUTO_CONTEXT_ADJUST = True   # Auto-adjust context limit per channel based on model's advertised max (minus dynamic buffer ≈7% of model max, floored at 10k). Supported by OpenRouter and NanoGPT.
 
+CHAT_VIDEO_MAX_BYTES = 25 * 1024 * 1024  # Max total size of video attachments embedded inline (base64 video_url) in a chat turn so a video-capable text model can watch them. Larger videos are skipped for chat (the model gets a text note) but still work as <createvideo use="reference"> references. Set to 0 to disable inline video.
+
 MAX_TOKENS = 0
 TEMPERATURE = 1.0
 TOP_K = 0
@@ -102,6 +104,9 @@ MAX_RESPONSE_SECONDS = 5       # Maximum seconds; set to 0 or < MIN to disable d
 ANCHORS_ALLOW_AUTO_REMOVE = True  # When False, <manageAnchor action="remove"> directives are ignored (add/update still auto-apply)
 
 TIMEZONE_OFFSET = "local"  # "local" = server's own timezone (DST-aware; the machine running Alcove), or a fixed UTC offset in hours (e.g. -6)
+HISTORY_GAP_MARKER_MINUTES = 30  # Saved-history turns have no timestamp (only the live turn does). A user turn that follows a quiet gap of at least this many minutes - and the oldest turn in context - gets a one-line "[time day date]" marker taken from its saved timestamp. 0 = never add markers
+SYSTEM_NOTICES_AS_SYSTEM_ROLE = False  # Platform notices saved as "system" rows (e.g. "[Your previous response was interrupted...]") are normally sent to the model as clearly-labeled user turns, because many providers (Anthropic, some chat templates) reject or hoist system messages that appear mid-conversation. True = send them with the real "system" role (only for providers that preserve position)
+ANONYMOUS_USAGE_PING = True  # True = once a day, send a random anonymous install ID (generated locally; NOT your IP address or any personal data) so the developer can count active installs. False = never contact the usage endpoint
 
 #### -------------------- TOOL MEMORY USAGE --------------------
 MAXIMIZE_AVAILABLE_CONTEXT = True  # True = vector search, runcmd, readweb use full available context budget (more API costs); False = use the capped limits below
@@ -200,6 +205,7 @@ LIVE_JOURNAL_PROMPT = """Can you please use the autojournal tool to write a mean
         * No calendar dates — never write the month, day of the month, or year (e.g. "September 26th" or "2026") in either journal type. Days of the week alone (e.g. "Saturday") are fine. 
         * Any prompts I ask you to generate
         * Mode information or changes
+        * Dreams, idle-time narratives, or anything following an [Alcove Notice: Dream…] / [Alcove Notice: Idle time…] marker — that content was imagined, not events we shared
         * Explicit sexual details (high level only)"""
  
 LIVE_JOURNAL_PERM_PROMPT = """Can you please use the permJournal tool to write a meaningful 250-300 word summary of our time together since the beginning of the conversation history above or since the last autoJournal/permJournal tools calls (whichever is most recent). Focus on the most important details, without losing nuance, and write it in third person.
@@ -215,6 +221,7 @@ Focus on the most important details, without losing nuance, and write it in thir
         * No calendar dates — never write the month, day of the month, or year (e.g. "September 26th" or "2026") in either journal type. Days of the week alone (e.g. "Saturday") are fine. 
         * Any prompts I ask you to generate
         * Mode information or changes
+        * Dreams, idle-time narratives, or anything following an [Alcove Notice: Dream…] / [Alcove Notice: Idle time…] marker — that content was imagined, not events we shared
         * Explicit sexual details (high level only)"""
 
 
@@ -260,8 +267,13 @@ INPUT_STREAM_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 ##### DO NOT MODIFY ANYTHING BELOW THIS LINE!
 #####
 DIRECT_REPLIES_ONLY = False
-# When set to a non-empty Discord username, only that user may run ! commands.
-# Leave blank ("") to allow anyone to use ! commands.
+# When set to a non-empty Discord username (the account username, not the
+# display name), only that user may run ! commands, AND in any server channel
+# that is not in !socialMode the bot replies only to that user (everyone else,
+# including other bots, is ignored). Use !socialMode to open a channel to group
+# chat (mentions / replies / auto-reply to a lone counterpart).
+# Leave blank ("") to keep the open behavior: the bot replies to everyone in
+# non-social channels and anyone may use ! commands.
 AUTHORIZED_HUMAN_DISCORD_USERNAME = ""
 DISPLAY_CMD_OUTPUT = False
 SEARCH_REFERENCES_SEMANTIC_DEPTH = 5  # number of semantic equivalents requested per search term

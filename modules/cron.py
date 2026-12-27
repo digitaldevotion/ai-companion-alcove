@@ -20,6 +20,7 @@ from .database import (
     reset_crontab_fail_count,
     delete_crontab_entry,
     update_crontab_entry,
+    is_autonomy_paused,
 )
 from .utils import safe_send, local_now
 from . import idle
@@ -174,6 +175,13 @@ async def _fire(db, row, companion_name, log_label, once=False):
 @tasks.loop(minutes=1)
 async def cron_tick_task():
     try:
+        # !pause: skip the whole tick while the global pause flag is set —
+        # no user-defined task fires. This is safe on resume: recurring
+        # tasks catch up at most one slot per tick (_check_recurring's
+        # debounce), and a one-time task whose fire time passed during the
+        # pause simply fires on the first tick after !resume.
+        if is_autonomy_paused():
+            return
         companions = idle.discover_companions()
         now_local = _local_now_naive()
         for companion_name in companions:

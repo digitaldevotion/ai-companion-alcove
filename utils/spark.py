@@ -642,7 +642,7 @@ def finale_lines(root, target_dir, used_default):
             ("To talk to your new companion, simply create a new Discord "
              "channel for them and type:", "38;5;252"),
             ("", ""),
-            ("!switchCompanion " + target_dir.name, "1;38;5;220"),
+            ("!switch " + target_dir.name, "1;38;5;220"),
         ]
     return lines
 

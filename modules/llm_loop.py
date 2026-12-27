@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 
 import config
 from . import state
+from .attachments import resolve_reference_media
 from .tool_rounds import ToolRounds
 from . import idle
 from .directives import process_response
@@ -19,7 +20,7 @@ from .llm_prompt_builder import (
     get_ai_response, get_image_response, get_video_response,
 )
 from .database import get_channel_setting
-from .utils import send_spoilered_code_blocks, safe_send, safe_send_chunked, estimate_tokens, msg_tokens
+from .utils import send_spoilered_code_blocks, safe_send, safe_send_chunked, reply_kwargs, estimate_tokens, msg_tokens
 
 
 @dataclass
@@ -32,13 +33,15 @@ class LLMLoopResult:
     had_journal_write: bool = False
     tts_text: str | None = None
     tts_voice_id: str | None = None
+    dropped_reason: str | None = None
 
 
 async def run_llm_loop(full_messages, ctx, message, is_voice_message,
-                        reference_images_by_channel,
+                        reference_image_msgs_by_channel,
                         consecutive_reacts_by_channel,
                         client, history_end_idx=0,
-                        reference_videos_by_channel=None):
+                        reference_video_msgs_by_channel=None, reply_ref=None,
+                        presend_check=None):
     result = LLMLoopResult(is_voice_message=is_voice_message)
 
     response_model = ctx.current_voice_model if is_voice_message else ctx.current_text_model
@@ -96,6 +99,36 @@ async def run_llm_loop(full_messages, ctx, message, is_voice_message,
 
     state.LAST_INTERACTION_CHANNEL = ctx.channel_name
 
+    # Social mode: last typing check before anything is sent. presend_check is
+    # an async callable returning (action, reason, note):
+    #   "send"  - go ahead;
+    #   "drop"  - say nothing (the caller keeps the turn as context);
+    #   "regen" - the channel moved while we generated, so append `note`
+    #             (the new messages) and generate once more, then re-check
+    #             (a second "regen" is not honored).
+    if presend_check is not None:
+        action, reason, note = await presend_check(True)
+        if action == "regen" and note is not None:
+            print(f"🔁 [{ctx.channel_name}] New messages arrived while composing — regenerating the reply once")
+            full_messages.append(note)
+            response_text, thinking_text = await get_ai_response(
+                full_messages, model=response_model,
+                reasoning_effort=ctx.current_reasoning_effort,
+                temperature=ctx.current_temperature, top_k=ctx.current_top_k,
+                channel_key=ctx.channel_name,
+                provider_lock=response_provider_lock,
+                debug_enabled=ctx.debug_enabled,
+            )
+            action, reason, note = await presend_check(False)
+        if action == "drop":
+            if thinking_msg is not None:
+                try:
+                    await thinking_msg.delete()
+                except Exception:
+                    pass
+            result.dropped_reason = reason or "held back"
+            return result
+
     if thinking_msg is not None:
         try:
             await thinking_msg.delete()
@@ -116,15 +149,27 @@ async def run_llm_loop(full_messages, ctx, message, is_voice_message,
     total_ctx = sum(msg_tokens(m, channel_key=ctx.channel_name) for m in full_messages) + estimate_tokens(response_text, channel_key=ctx.channel_name)
     print(f"📊 [{ctx.channel_name}] Context: ~{total_ctx:,} tokens (budget: {ctx.current_context_limit:,})")
 
-    _ref_imgs = reference_images_by_channel.get(ctx.channel_name)
+    # Reference-media POINTERS (channel -> (channel_id, message_id)), not
+    # payloads: the handlers refetch the pointered message on demand (fresh
+    # signed CDN URLs — never a stale/expired copy) only when a
+    # <createimage>/<createvideo use="reference"> directive actually fires.
+    # A missing/deleted message resolves to [] with one console warning and
+    # the generation proceeds without references (never an error).
+    _ref_img_ptr = reference_image_msgs_by_channel.get(ctx.channel_name)
     async def channel_image_handler(prompt, reference_images=None):
-        refs = reference_images if reference_images is not None else _ref_imgs
+        refs = reference_images
+        if refs is None and _ref_img_ptr is not None:
+            refs = await resolve_reference_media(client, _ref_img_ptr, "image")
         return await get_image_response(prompt, model=ctx.current_image_model, reference_images=refs, provider_lock=ctx.current_image_provider_lock)
 
-    _ref_vids = (reference_videos_by_channel or {}).get(ctx.channel_name)
+    _ref_vid_ptr = (reference_video_msgs_by_channel or {}).get(ctx.channel_name)
     async def channel_video_handler(prompt, reference_images=None, reference_videos=None, seconds=None):
-        refs_img = reference_images if reference_images is not None else _ref_imgs
-        refs_vid = reference_videos if reference_videos is not None else _ref_vids
+        refs_img = reference_images
+        if refs_img is None and _ref_img_ptr is not None:
+            refs_img = await resolve_reference_media(client, _ref_img_ptr, "image")
+        refs_vid = reference_videos
+        if refs_vid is None and _ref_vid_ptr is not None:
+            refs_vid = await resolve_reference_media(client, _ref_vid_ptr, "video")
         return await get_video_response(prompt, model=ctx.current_video_model,
                                           reference_images=refs_img, reference_videos=refs_vid,
                                           seconds=seconds, provider_lock=ctx.current_video_provider_lock)
@@ -151,6 +196,7 @@ async def run_llm_loop(full_messages, ctx, message, is_voice_message,
         active_companion=ctx.active_companion, send_func=safe_send,
         channel_name=ctx.channel_name,
         anchor_review_ctx=ctx, delivered_videos=delivered_videos,
+        client=client, reply_ref=reply_ref,
     )
     if inline_display_text:
         voice_text_parts.append(inline_display_text)
@@ -164,7 +210,7 @@ async def run_llm_loop(full_messages, ctx, message, is_voice_message,
         consecutive_reacts_by_channel[ctx.channel_name] = max(0, ch_reacts - 1)
 
     if tool_results and config.MAX_TOOL_ROUNDS > 0 and display_text:
-        await safe_send_chunked(message.channel, display_text)
+        await safe_send_chunked(message.channel, display_text, **reply_kwargs(reply_ref))
         voice_text_parts.append(display_text)
         display_text = ""
 
@@ -189,12 +235,13 @@ async def run_llm_loop(full_messages, ctx, message, is_voice_message,
             active_companion=ctx.active_companion, send_func=safe_send,
             channel_name=ctx.channel_name, delivered_videos=delivered_videos,
             anchor_review_ctx=ctx, execute_tools=not summary,
+            client=client, reply_ref=reply_ref,
         )
         result.had_journal_write |= journal_write
         if inline:
             voice_text_parts.append(inline)
         if display:
-            await safe_send_chunked(message.channel, display)
+            await safe_send_chunked(message.channel, display, **reply_kwargs(reply_ref))
             voice_text_parts.append(display)
         return reply, results
 

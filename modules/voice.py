@@ -19,7 +19,7 @@ OPENROUTER_KEY = getattr(config, "OPENROUTER_KEY", "")
 VOICE_ID = getattr(config, "VOICE_ID", "")
 VOICE_TRANSCRIPTION_MODEL = getattr(config, "VOICE_TRANSCRIPTION_MODEL", "")
 from . import state
-from .utils import HTTP_PIN, strip_truncation_marker
+from .utils import HTTP_PIN, strip_truncation_marker, OPENROUTER_ATTRIBUTION
 from .voice_utils import mp3_to_pcm, play_pcm_on_voice_client
 
 _ELEVENLABS_TIMEOUT = aiohttp.ClientTimeout(total=120)
@@ -187,7 +187,11 @@ async def get_openrouter_credits():
             try:
                 async with session.get(
                     f"{_OPENROUTER_BASE}/key",
-                    headers={"Authorization": f"Bearer {OPENROUTER_KEY}", **HTTP_PIN},
+                    headers={
+                        "Authorization": f"Bearer {OPENROUTER_KEY}",
+                        **OPENROUTER_ATTRIBUTION,
+                        **HTTP_PIN,
+                    },
                 ) as resp:
                     if resp.status == 200:
                         key_data = (await resp.json()).get("data", {}) or {}
@@ -206,7 +210,11 @@ async def get_openrouter_credits():
             else:
                 async with session.get(
                     f"{_OPENROUTER_BASE}/credits",
-                    headers={"Authorization": f"Bearer {OPENROUTER_KEY}", **HTTP_PIN},
+                    headers={
+                        "Authorization": f"Bearer {OPENROUTER_KEY}",
+                        **OPENROUTER_ATTRIBUTION,
+                        **HTTP_PIN,
+                    },
                 ) as resp:
                     if resp.status == 200:
                         data = (await resp.json()).get("data", {}) or {}
@@ -328,6 +336,7 @@ async def _tts_openrouter(text, voice_id=None, model=None):
     headers = {
         "Authorization": f"Bearer {OPENROUTER_KEY}",
         "Content-Type": "application/json",
+        **OPENROUTER_ATTRIBUTION,
         **HTTP_PIN,
     }
     payload = {
@@ -443,6 +452,7 @@ async def _stt_openrouter(audio_bytes, filename="audio.ogg"):
     headers = {
         "Authorization": f"Bearer {OPENROUTER_KEY}",
         "Content-Type": "application/json",
+        **OPENROUTER_ATTRIBUTION,
         **HTTP_PIN,
     }
     payload = {

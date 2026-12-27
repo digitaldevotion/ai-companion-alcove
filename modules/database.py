@@ -5,13 +5,14 @@
 # This software is distributed as FREEWARE. Please refer to the readme.txt file for more information.
 # ============================================
 import os
+import re
 import shutil
 import sqlite3
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from .utils import estimate_tokens, local_now
+from .utils import estimate_tokens, local_now, db_timestamp_to_bot_local, format_clock_stamp
 
 
 # Registry to track which channel is mapped to which companion
@@ -429,24 +430,89 @@ def save_message(db, channel, role, content, name=None):
     return cursor.lastrowid
 
 
-def get_recent_messages(db, channel, before_id=None, *, token_budget=None, channel_key=None):
+_BAKED_STAMP_RE = re.compile(r"^\d{1,2}:\d{2} [AP]M [A-Za-z]+ [A-Za-z]+ \d{1,2}, \d{4}:")
+
+
+def get_max_message_id(db, channel):
+    """Id of the newest row saved for the channel (None if there are none)."""
+    row = db.execute("SELECT MAX(id) FROM messages WHERE channel = ?", (channel,)).fetchone()
+    return row[0] if row else None
+
+
+def _strip_baked_prefix(content, name):
+    """Remove a legacy '<time> <day> <date>:<name>: ' prefix baked into the
+    content of social-mode context-only rows (main.py saved them that way
+    before the loader rendered speaker labels itself). The row's own
+    timestamp column carries the time, and the loader adds the name label, so
+    leaving the prefix in would double both. Only strips when the prefix is
+    followed by the row's own speaker label, so ordinary messages that merely
+    start with a time are untouched."""
+    if not name or not content:
+        return content
+    m = _BAKED_STAMP_RE.match(content)
+    if not m:
+        return content
+    rest = content[m.end():]
+    label = f"{name}: "
+    if rest.startswith(label):
+        return rest[len(label):]
+    return content
+
+
+def _history_gap_minutes():
+    try:
+        import config as _config
+        return float(getattr(_config, "HISTORY_GAP_MARKER_MINUTES", 30))
+    except Exception:
+        return 30.0
+
+
+def get_recent_messages(db, channel, before_id=None, *, token_budget=None, channel_key=None,
+                        after_id=None, exclude_ids=()):
     """Return chronological history strictly before before_id (or through the latest row).
 
     With a budget, read newest first and keep the contiguous suffix that fits.
     Without a budget, return the full history without estimating its size.
+
+    Row rendering:
+      - user rows:   "<name>: <content>" (legacy baked-in time/name prefixes
+                     from social-mode context rows are stripped first).
+      - system rows: role "system" (platform notices such as the voice
+                     "[Your previous response was interrupted…]" markers are
+                     NOT the companion's speech and must not be replayed as
+                     assistant turns). provider.py demotes mid-conversation
+                     system messages to labeled user turns when sending.
+      - anything else: assistant.
+
+    Time awareness: the live turn carries the only per-message timestamp. To
+    keep the model oriented without paying ~15 tokens on every row, a user
+    row that follows a quiet gap of config.HISTORY_GAP_MARKER_MINUTES or more
+    (0 disables), and the oldest user row in the loaded window, get a
+    "[<time>]" line from the row's own timestamp column.
     """
-    query = "SELECT role, name, content FROM messages WHERE channel = ?"
+    query = "SELECT role, name, content, timestamp FROM messages WHERE channel = ?"
     params = [channel]
     if before_id is not None:
         query += " AND id < ?"
         params.append(before_id)
+    if after_id is not None:
+        query += " AND id > ?"
+        params.append(after_id)
+    for _xid in exclude_ids:
+        if _xid is not None:
+            query += " AND id != ?"
+            params.append(_xid)
     query += " ORDER BY id DESC" if token_budget is not None else " ORDER BY id"
     cursor = db.execute(query, params)
     messages = []
+    stamps = []  # parallel to messages: raw row timestamp strings
     try:
-        for role, name, content in cursor:
+        for role, name, content, ts in cursor:
             if role == "user":
-                message = {"role": "user", "content": f"{name}: {content}"}
+                body = _strip_baked_prefix(content, name)
+                message = {"role": "user", "content": f"{name}: {body}"}
+            elif role == "system":
+                message = {"role": "system", "content": f"{content}"}
             else:
                 message = {"role": "assistant", "content": f"{content}"}
             if token_budget is not None:
@@ -455,11 +521,40 @@ def get_recent_messages(db, channel, before_id=None, *, token_budget=None, chann
                     break
                 token_budget -= cost
             messages.append(message)
+            stamps.append(ts)
     finally:
         cursor.close()
     if token_budget is not None:
         messages.reverse()
+        stamps.reverse()
+    _add_gap_markers(messages, stamps)
     return messages
+
+
+def _add_gap_markers(messages, stamps):
+    gap_minutes = _history_gap_minutes()
+    if gap_minutes <= 0 or not messages:
+        return
+    prev_dt = None
+    for i, (message, ts) in enumerate(zip(messages, stamps)):
+        try:
+            cur_dt = datetime.fromisoformat(ts)
+        except (TypeError, ValueError):
+            prev_dt = None
+            continue
+        gap_before = (prev_dt is None
+                      or (cur_dt - prev_dt).total_seconds() >= gap_minutes * 60)
+        prev_dt = cur_dt
+        if message["role"] != "user" or not gap_before:
+            continue
+        # Skip rows where the time itself is the content-less platform noise
+        # (tool results / input streams are user rows named "system").
+        if message["content"].startswith("system: "):
+            continue
+        local_dt = db_timestamp_to_bot_local(ts)
+        if local_dt is None:
+            continue
+        message["content"] = f"[{format_clock_stamp(local_dt)}]\n{message['content']}"
 
 
 def get_registry_channel_setting(channel, param, default=None):
@@ -535,6 +630,55 @@ def clear_social_mode(channel_name):
     clear_registry_channel_setting(channel_name, "social_mode")
 
 
+# --- auto mode (per channel, registry.db; hidden command — NOT in !help) ---
+# Social-mode only: re-rolls a flat chance to answer another bot's message
+# every few seconds (see idle.auto_mode_tick_task). "auto_mode_delay" is the
+# optional centre of the re-roll delay in seconds (+/- AUTO_DELAY_JITTER).
+
+def is_auto_mode(channel_name):
+    return get_registry_channel_setting(channel_name, "auto_mode", "0") == "1"
+
+
+def get_auto_mode_delay(channel_name):
+    """The channel's custom re-roll delay in seconds, or None for the default."""
+    raw = get_registry_channel_setting(channel_name, "auto_mode_delay", None)
+    try:
+        return float(raw) if raw not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def set_auto_mode(channel_name, delay=None):
+    set_registry_channel_setting(channel_name, "auto_mode", "1")
+    if delay is None:
+        clear_registry_channel_setting(channel_name, "auto_mode_delay")
+    else:
+        set_registry_channel_setting(channel_name, "auto_mode_delay", str(delay))
+
+
+def clear_auto_mode(channel_name):
+    clear_registry_channel_setting(channel_name, "auto_mode")
+    clear_registry_channel_setting(channel_name, "auto_mode_delay")
+
+
+def delete_recent_context_row(db, channel, name, content, scan=15):
+    """Delete the newest of the last `scan` rows that is this exact user row.
+
+    Used when a message that was saved as plain context is about to be
+    answered after all: the normal path saves it again (marked, and in its
+    right place), so the earlier copy must go. Returns True if one was deleted.
+    """
+    rows = db.execute(
+        "SELECT id, role, name, content FROM messages WHERE channel = ? ORDER BY id DESC LIMIT ?",
+        (channel, scan)).fetchall()
+    for row_id, role, row_name, row_content in rows:
+        if role == "user" and row_name == name and row_content == content:
+            db.execute("DELETE FROM messages WHERE id = ?", (row_id,))
+            db.commit()
+            return True
+    return False
+
+
 def get_social_mode_focus(guild_name):
     return get_registry_global_var(f"social_mode_focus::{guild_name}")
 
@@ -545,6 +689,24 @@ def set_social_mode_focus(guild_name, channel_name):
 
 def clear_social_mode_focus(guild_name):
     delete_registry_global_var(f"social_mode_focus::{guild_name}")
+
+
+# --- autonomy pause (cross-companion; stored in registry.db) ---
+# Global !pause / !resume flag (hidden commands — deliberately not in !help).
+# While set, cron.cron_tick_task (user-defined scheduled tasks) and
+# idle.idle_action_tick_task (idle actions, idle notes, dream timers,
+# random thoughts) skip their ticks entirely, for EVERY companion.
+
+def is_autonomy_paused():
+    return get_registry_global_var("autonomy_paused") == "1"
+
+
+def set_autonomy_paused():
+    set_registry_global_var("autonomy_paused", "1")
+
+
+def clear_autonomy_paused():
+    delete_registry_global_var("autonomy_paused")
 
 
 def get_anchored_memories(db, channel_name):

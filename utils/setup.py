@@ -529,7 +529,7 @@ def load_template(template_path):
 
     return content, {
         "text": grab("CURRENT_TEXT_MODEL", "z-ai/glm-5.3-flash"),
-        "image": grab("CURRENT_IMAGE_MODEL", "google/gemini-3.1-flash-image-preview"),
+        "image": grab("CURRENT_IMAGE_MODEL", "google/gemini-nano-banana-3"),
         "video": grab("CURRENT_VIDEO_MODEL", "google/veo-3.1-lite"),
     }
 
@@ -541,7 +541,7 @@ def model_defaults(provider):
         text = "zai-org/" + text[len("z-ai/"):]
     if provider == "openrouter":
         return {"text": text, "image": t["image"], "video": t["video"]}
-    return {"text": text, "image": "nano-banana-2", "video": "google/gemini-omni-flash/v1.2"}
+    return {"text": text, "image": "nano-banana-3", "video": "google/gemini-omni-flash/v1.2"}
 
 
 # Voice defaults per provider: voice, TTS model, transcription model.

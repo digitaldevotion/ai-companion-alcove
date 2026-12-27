@@ -30,5 +30,6 @@ A meaningful 250-300 word summary of our time together since the beginning of th
         * No calendar dates — never write the month, day of the month, or year (e.g. "September 26th" or "2026") in either journal type. Days of the week alone (e.g. "Saturday") are fine.
         * Any prompts I ask you to generate
         * Mode information or changes
+        * Dreams, idle-time narratives, or anything following an [Alcove Notice: Dream…] / [Alcove Notice: Idle time…] marker — that content was imagined, not events we shared
         * explicit sexual details (high level only)
   

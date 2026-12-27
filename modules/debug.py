@@ -124,7 +124,7 @@ def _render_content(content):
             else:
                 # Estimate byte size for image_url / input_audio / inline_data
                 size = 0
-                payload = block.get("image_url") or block.get("input_audio") or block.get("data") or block
+                payload = block.get("image_url") or block.get("video_url") or block.get("input_audio") or block.get("data") or block
                 try:
                     size = len(json.dumps(payload, default=str))
                 except (TypeError, ValueError):

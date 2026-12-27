@@ -13,7 +13,7 @@ import config
 import discord
 import io
 from .database import add_anchored_memory, remove_anchored_memory, update_anchored_memory, get_anchored_memory, is_social_mode, add_crontab_entry, update_crontab_entry, delete_crontab_entry, get_crontab_entry, list_crontab_entries
-from .utils import safe_send_chunked, build_channel_key, build_dm_key, tokens_to_bytes, estimate_tokens, tool_result_cap, decode_file_bytes, CODEC_CP1252, HTTP_PIN, local_now
+from .utils import safe_send_chunked, reply_kwargs, build_channel_key, build_dm_key, tokens_to_bytes, estimate_tokens, tool_result_cap, decode_file_bytes, CODEC_CP1252, HTTP_PIN, local_now, OPENROUTER_ATTRIBUTION
 from .video_delivery import deliver_video
 from .image_delivery import deliver_image
 import json
@@ -48,6 +48,7 @@ from .prompt_sections import begin, end
 #   {"type": "websearch", "query": "..."}                 — search the web for real-time information
 #   {"type": "attachfiletochannel", "source": "..."}            — read a file/URL, post it to Discord, and attach it to the model's context
 #   {"type": "haptic", "action": "...", ...}              — control a haptic (Buttplug/Intiface) device
+#   {"type": "alcovecommand", "command": "..."}           — run an allowlisted !command (e.g. "!updateJournal perm")
 #   {"type": "toolchain", "content": "..."}               — multi-step marker; keeps the tool-round loop running
 #   {"type": "hidden_comment", "content": "..."}          — silently swallowed; never printed anywhere
 #   {"type": "malformed", "tag": "...", "raw": "..."}     — opening tag could not be parsed (even leniently);
@@ -131,13 +132,15 @@ from .prompt_sections import begin, end
 #   <haptic action="stop">
 #   </haptic>
 #
+#   <alcoveCommand>!updateJournal perm</alcoveCommand>
+#
 #   <hidden_comment>
 #   this is not visible
 #   </hidden_comment>
 
-_KNOWN_DIRECTIVES = {"output", "writefile", "readfile", "runcmd", "createimage", "createvideo", "readweb", "readimage", "readskill", "saveglobalanchor", "deleteglobalanchor", "manageanchor", "react", "autojournal", "permjournal", "groupchat", "task", "websearch", "attachfiletochannel", "haptic", "toolchain", "hidden_comment"}
+_KNOWN_DIRECTIVES = {"output", "writefile", "readfile", "runcmd", "createimage", "createvideo", "readweb", "readimage", "readskill", "saveglobalanchor", "deleteglobalanchor", "manageanchor", "react", "autojournal", "permjournal", "groupchat", "task", "websearch", "attachfiletochannel", "haptic", "alcovecommand", "toolchain", "hidden_comment"}
 _DIRECTIVE_OPEN = re.compile(
-    r'<(output|writefile|readfile|runcmd|createimage|createvideo|readweb|readimage|readskill|saveglobalanchor|deleteglobalanchor|manageanchor|react|autojournal|permjournal|groupchat|task|websearch|attachfiletochannel|haptic|toolchain|hidden_comment)'
+    r'<(output|writefile|readfile|runcmd|createimage|createvideo|readweb|readimage|readskill|saveglobalanchor|deleteglobalanchor|manageanchor|react|autojournal|permjournal|groupchat|task|websearch|attachfiletochannel|haptic|alcovecommand|toolchain|hidden_comment)'
     r'((?:\s+[A-Za-z][\w-]*\s*=\s*"[^"]*")*)\s*>',
     re.IGNORECASE,
 )
@@ -186,6 +189,7 @@ _DIRECTIVE_ATTRS = {
     "manageanchor": ("action", "id"),
     "task": ("action", "event_type", "when", "status", "id"),
     "haptic": ("action", "intensity", "duration", "device", "feature", "position"),
+    "alcovecommand": (),
 }
 
 
@@ -485,6 +489,9 @@ def _emit_directive_segment(segments, directive_type, directive_arg, body_lines,
             "feature": (attrs.get("feature") or "").strip() or None,
             "position": (attrs.get("position") or "").strip(),
         })
+    elif directive_type == "alcovecommand":
+        command = directive_arg + "\n" + body if directive_arg else body
+        segments.append({"type": "alcovecommand", "command": " ".join(command.split())})
     elif directive_type == "toolchain":
         segments.append({"type": "toolchain", "content": (directive_arg + "\n" + body if directive_arg else body).strip()})
     elif directive_type == "hidden_comment":
@@ -1402,8 +1409,7 @@ async def execute_websearch(query, token_budget=None):
         headers = {
             "Authorization": f"Bearer {config.OPENROUTER_KEY}",
             "Content-Type": "application/json",
-            "HTTP-Referer": "https://discord.com",
-            "X-Title": "Alcove websearch",
+            **OPENROUTER_ATTRIBUTION,
             **HTTP_PIN,
         }
         payload = {
@@ -1657,21 +1663,40 @@ async def _resolve_reference_images(source_attr):
     return data_uris, errors
 
 
-def _merge_reference_images(src_refs, use_refs, channel_name):
+async def _resolve_channel_reference_images(client, channel_name):
+    """Refetch the channel's pointered reference images as fresh data URIs.
+
+    The channel's <createimage use="reference"> attachments are stored as a
+    POINTER to the media-bearing Discord message (see
+    state._reference_image_msg_by_channel), not as resident base64 payloads.
+    Returns [] when the channel has no pointer; a failed refetch also logs
+    one console warning and returns [] (deliberately soft — the generation
+    then proceeds without references).
+    """
+    from . import state as _state
+    from .attachments import resolve_reference_media
+    ptr = _state._reference_image_msg_by_channel.get(channel_name)
+    if not ptr:
+        return []
+    return await resolve_reference_media(client, ptr, "image")
+
+
+def _merge_reference_images(src_refs, use_refs, channel_refs):
     # Combine explicitly-resolved source data URIs with the channel's
-    # user-attached reference images. Precedence/merge semantics:
+    # user-attached reference images. channel_refs is the channel's
+    # ALREADY-refetched reference images (see _resolve_channel_reference_images)
+    # — or None/[] when the channel has none; it is only consulted when both
+    # source refs and use="reference" are present. Precedence/merge semantics:
     #   source only               → source URIs
     #   use="reference" only      → None (the handler falls back to the
-    #                                channel's user-attached images)
+    #                                channel's pointer and refetches itself)
     #   both                      → channel attachments + source URIs merged
     #   neither                   → [] (explicitly no references)
     if not src_refs:
         return None if use_refs else []
     if not use_refs:
         return src_refs
-    from . import state as _state
-    channel_refs = _state._reference_images_by_channel.get(channel_name) or []
-    return list(channel_refs) + src_refs
+    return list(channel_refs or []) + src_refs
 
 
 async def _prepare_source_reference_images(source_attr, prompt, result_type, _send):
@@ -2690,7 +2715,39 @@ async def execute_haptic(seg, block_runcmd=False, status_message=None, db=None, 
     return ok, msg
 
 
-async def process_response(response_text, channel, image_handler=None, video_handler=None, token_budget=None, db=None, user_message=None, consecutive_reacts=0, suppress_reacts=False, active_companion=None, send_func=None, channel_name=None, anchor_review_ctx=None, block_runcmd=False, delivered_videos=None, send_text_inline=True, execute_tools=True):
+# normalized command -> name of the state.py attribute holding its prompt
+_ALCOVE_COMMANDS = {
+    "!updatejournal": "LIVE_JOURNAL_PROMPT",
+    "!updatejournal perm": "LIVE_JOURNAL_PERM_PROMPT",
+}
+_ALCOVE_COMMANDS_LABEL = "!updateJournal, !updateJournal perm"
+
+
+def execute_alcovecommand(command):
+    # Resolve an allowlisted !command invoked by the model via <alcoveCommand>.
+    # These commands do not act on their own: like the user-typed command, they
+    # produce the instruction prompt (the same configured text the !command
+    # injects as a user turn). It is returned as a tool result, and the tool-round
+    # loop's follow-up call lets the model act on it (e.g. emit <autoJournal>).
+    # Returns (success: bool, message: str)
+    from . import state as _state
+    normalized = " ".join((command or "").split()).lower()
+    if normalized and not normalized.startswith("!"):
+        normalized = "!" + normalized
+    attr = _ALCOVE_COMMANDS.get(normalized)
+    if attr is None:
+        shown = (command or "").strip()[:100] or "(empty)"
+        return False, f"Unknown or unsupported command: {shown}. Allowed commands: {_ALCOVE_COMMANDS_LABEL}."
+    if getattr(config, "MAX_TOOL_ROUNDS", 0) <= 0:
+        return False, ("This command needs a follow-up tool round, but tool rounds are disabled "
+                       "(MAX_TOOL_ROUNDS = 0). Tell the user to run the command themselves.")
+    prompt = getattr(_state, attr, "") or ""
+    if not prompt.strip():
+        return False, f"The prompt for {normalized} is not configured."
+    return True, prompt
+
+
+async def process_response(response_text, channel, image_handler=None, video_handler=None, token_budget=None, db=None, user_message=None, consecutive_reacts=0, suppress_reacts=False, active_companion=None, send_func=None, channel_name=None, anchor_review_ctx=None, block_runcmd=False, delivered_videos=None, send_text_inline=True, execute_tools=True, client=None, reply_ref=None):
     # Parse directives from the response, execute them, and return:
     #   (display_text, tool_results, had_react, react_was_posted, had_journal_write,
     #    inline_display_text)
@@ -2737,6 +2794,8 @@ async def process_response(response_text, channel, image_handler=None, video_han
     #   {"type": "video", "prompt": ..., "path": ..., "success": bool, "error": ...}
     #     — path is the local file path and is None on failure; success means a
     #     local copy exists (even if the Discord upload failed).
+    #   {"type": "alcovecommand", "command": ..., "success": bool, "output": ...}
+    #     — output is the command's instruction prompt (success) or an error message.
     #   {"type": "toolchain", "success": True, "note": ...}
     #     — inert multi-step marker; keeps the tool-round loop going (see
     #     utils.should_skip_summary_round).
@@ -2758,6 +2817,8 @@ async def process_response(response_text, channel, image_handler=None, video_han
     #   ordering (main assistant turn, then the review turns). Pass None on tool
     #   follow-up rounds and the review's own inner process_response call to
     #   suppress the flag and prevent recursion.
+    # reply_ref: optional utils.ReplyRef. The first text message this call posts
+    #   inline is sent as a native Discord reply using it (one-shot).
     # Returns a 6-tuple: (display_text, tool_results, had_react,
     #   react_was_posted, had_journal_write, inline_display_text).
     had_journal_write = False
@@ -2790,7 +2851,9 @@ async def process_response(response_text, channel, image_handler=None, video_han
             return
         inline_text_parts.append(joined)
         try:
-            await safe_send_chunked(channel, joined)
+            # First text posted this turn is the native Discord reply (see
+            # utils.ReplyRef); later flushes are plain messages.
+            await safe_send_chunked(channel, joined, **reply_kwargs(reply_ref))
         except Exception as e:
             print(f"⚠️ Failed to post response text inline: {e}")
 
@@ -2947,7 +3010,13 @@ async def process_response(response_text, channel, image_handler=None, video_han
             src_note = f" (incl. {len(src_refs)} source image(s))" if src_refs else ""
             print(f"🎨 createimage directive{ref_label}{src_note}: {prompt[:100]}")
             await _send(f"*🎨 Generating image{ref_label}...*")
-            reference_images = _merge_reference_images(src_refs, use_refs, channel_name)
+            # Resolve the channel's reference images ONLY for the both-present
+            # merge case (source refs + use="reference"): the use-only case
+            # passes None below and the HANDLER refetches its pointer itself,
+            # and neither/src-only never touch channel attachments.
+            channel_ref_imgs = (await _resolve_channel_reference_images(client, channel_name)
+                                if (src_refs and use_refs) else None)
+            reference_images = _merge_reference_images(src_refs, use_refs, channel_ref_imgs)
             result = await image_handler(prompt, reference_images=reference_images)
             local_path = await deliver_image(channel, result, prompt_slug=prompt, send_func=_send)
             # success = a local copy exists on disk (even if the Discord
@@ -2987,7 +3056,10 @@ async def process_response(response_text, channel, image_handler=None, video_han
             src_note = f" (incl. {len(src_refs)} source image(s))" if src_refs else ""
             print(f"🎬 createvideo directive{ref_label}{dur_label}{src_note}: {prompt[:100]}")
             await _send(f"*🎬 Generating video{ref_label}... this may take a few minutes.*")
-            reference_images = _merge_reference_images(src_refs, use_refs, channel_name)
+            # Same both-present merge as the createimage branch above.
+            channel_ref_imgs = (await _resolve_channel_reference_images(client, channel_name)
+                                if (src_refs and use_refs) else None)
+            reference_images = _merge_reference_images(src_refs, use_refs, channel_ref_imgs)
             result = await video_handler(
                 prompt,
                 reference_images=reference_images,
@@ -3077,6 +3149,27 @@ async def process_response(response_text, channel, image_handler=None, video_han
             print(f"{icon} haptic result: {message[:200]}")
             tool_results.append({"type": "haptic",
                 "action": action,
+                "success": success,
+                "output": message,
+            })
+
+        elif seg["type"] == "alcovecommand":
+            command = seg["command"]
+            if block_runcmd:
+                print("🔒 alcoveCommand directive blocked: autonomous context (block_runcmd=True)")
+                await _send(
+                    "*🔒 The `alcoveCommand` directive is not available in autonomous "
+                    "contexts (idle/dream/anchor review).*"
+                )
+                continue
+            success, message = execute_alcovecommand(command)
+            if success:
+                print(f"📓 {command[:100]} called")
+            else:
+                print(f"⚠️ alcoveCommand result: {message[:200]}")
+                await _send(f"*⚠️ {message[:500]}*")
+            tool_results.append({"type": "alcovecommand",
+                "command": command,
                 "success": success,
                 "output": message,
             })

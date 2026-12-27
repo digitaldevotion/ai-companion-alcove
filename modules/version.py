@@ -5,5 +5,5 @@
 # channel: 0 = Experiment Channel, 1 = Release Channel - Only used as fallback when config.py doesn't exist
 # ============================================
 
-version = 35065
+version = 36018
 channel = 0

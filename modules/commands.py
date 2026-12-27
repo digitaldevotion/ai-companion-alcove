@@ -35,7 +35,9 @@ from .database import (
     delete_global_var, list_global_vars,
     get_db, get_channel_companion, set_channel_companion,
     is_social_mode, set_social_mode, clear_social_mode,
+    is_auto_mode, set_auto_mode, clear_auto_mode,
     get_social_mode_focus, set_social_mode_focus, clear_social_mode_focus,
+    is_autonomy_paused, set_autonomy_paused, clear_autonomy_paused,
     list_crontab_entries, delete_crontab_entry, update_crontab_entry, get_crontab_entry,
     set_crontab_last_fired, reset_crontab_fail_count,
 )
@@ -124,8 +126,8 @@ def _build_context_detailed(layers, history, channel_name, current_context_limit
         "System Prompt",
         "Secondary Instructions",
         "Tool & Skill Defs",
-        "History Context",
         "Reference Context",
+        "History Context",
         "Dynamic Files",
         "Memory Anchors",
         "Session Context",
@@ -152,7 +154,12 @@ def _build_context_detailed(layers, history, channel_name, current_context_limit
         filled = int((t / current_context_limit) * BAR_WIDTH) if current_context_limit else 0
         filled = max(filled, 1) if t > 0 else 0
         bar = "▓" * filled + "░" * (BAR_WIDTH - filled)
-        rows.append(f"`{name:<22s} {bar}  ~{t:,}`")
+        label = name
+        if name == "Session Context":
+            n_msgs = len(history)
+            n_text = f"{n_msgs:,}" if n_msgs < 10000 else f"{n_msgs // 1000}k"
+            label = f"{name} ({n_text})"
+        rows.append(f"`{label:<22s} {bar}  ~{t:,}`")
         bar_letters.append(bar_labels[name])
         bar_sizes.append(t)
 
@@ -270,6 +277,12 @@ def _build_channel_settings_block(db, channel_name):
             topk_display = topk_raw
     lines.append(f"`!topk` — {topk_display}")
 
+    reminder_interval = get_channel_setting(db, channel_name, "reminder_interval")
+    if reminder_interval and get_channel_setting(db, channel_name, "reminder_text"):
+        lines.append(f"`!reminder` — every {reminder_interval} messages")
+    else:
+        lines.append("`!reminder` — off")
+
     lines.append("────────────────────")
     lines.append("**Dynamic Files**")
     rows = list_channel_settings_by_prefix(db, channel_name, "dynamic_file_")
@@ -352,7 +365,7 @@ async def _voice_preflight_openrouter():
     return "\n\n" + "\n\n".join(warnings)
 
 
-async def _do_join_live(message, channel_name, db):
+async def _do_join_live(message, channel_name, db, client=None):
     # Start a live voice session on the author's current voice channel.
     # Body extracted verbatim from the !joinLive handler (single source of
     # truth — also used by !joinLiveFrom). Returns True if the session
@@ -408,6 +421,7 @@ async def _do_join_live(message, channel_name, db):
     async def _on_utterance(wav_bytes, member):
         await process_live_voice_utterance(
             wav_bytes, member, live_channel_name, live_text_channel,
+            client=client,
         )
 
     session = voice_live.LiveVoiceSession(
@@ -793,6 +807,7 @@ async def _cmd_voicemodel(message, content, ctx, client):
     return True
 
 
+@_command("!switch", takes_args=True)
 @_command("!switchcompanion", takes_args=True)
 async def _cmd_switchcompanion(message, content, ctx, client):
     parts = content.split(maxsplit=1)
@@ -995,6 +1010,7 @@ async def _cmd_resetvoicemodel(message, content, ctx, client):
 async def _cmd_resetchannelsettings(message, content, ctx, client):
     removed = reset_channel_settings(ctx.db, ctx.channel_name)
     state.DYNAMIC_CONTEXT_FILE_LOCATIONS.pop(ctx.channel_name, None)
+    state._reminder_counter_by_channel.pop(ctx.channel_name, None)
     await message.channel.send(
         f"*Cleared all channel settings for `{ctx.channel_name}` ({removed} entries removed). "
         f"All defaults will now apply.*"
@@ -1100,6 +1116,66 @@ async def _cmd_topk(message, content, ctx, client):
             f"*Top K for `{ctx.channel_name}`: **{ctx.current_top_k}**{default_tag}.*\n"
             f"*Usage: `!topk <0-100>`*"
         )
+    return True
+
+
+def _clear_reminder(ctx):
+    clear_channel_setting(ctx.db, ctx.channel_name, "reminder_interval")
+    clear_channel_setting(ctx.db, ctx.channel_name, "reminder_text")
+    state._reminder_counter_by_channel.pop(ctx.channel_name, None)
+
+
+@_command("!reminder", takes_args=True)
+async def _cmd_reminder(message, content, ctx, client):
+    # Periodic payload-only system reminder (never saved to the DB).
+    #   !reminder              — show current reminder
+    #   !reminder off          — remove it (same as !noReminder)
+    #   !reminder <n> <text>   — inject <text> every n turns in this channel
+    usage = ("*Usage: `!reminder <n> <text>` — inject a system reminder every n messages · "
+             "`!reminder off` or `!noReminder` — remove it*")
+    parts = content.split(maxsplit=2)
+    if len(parts) == 1:
+        raw_interval = get_channel_setting(ctx.db, ctx.channel_name, "reminder_interval")
+        text = get_channel_setting(ctx.db, ctx.channel_name, "reminder_text")
+        if raw_interval and text:
+            count = state._reminder_counter_by_channel.get(ctx.channel_name, 0)
+            await safe_send_chunked(
+                message.channel,
+                f"*Reminder for `{ctx.channel_name}`: every **{raw_interval}** messages "
+                f"({count} counted so far).*\n>>> {text}\n{usage}",
+            )
+        else:
+            await message.channel.send(f"*No reminder set for `{ctx.channel_name}`.*\n{usage}")
+        return True
+    if parts[1].lower() == "off" and len(parts) == 2:
+        return await _cmd_noreminder(message, content, ctx, client)
+    try:
+        interval = int(parts[1])
+    except ValueError:
+        await message.channel.send(usage)
+        return True
+    text = parts[2].strip() if len(parts) > 2 else ""
+    if interval < 1 or not text:
+        await message.channel.send(usage)
+        return True
+    set_channel_setting(ctx.db, ctx.channel_name, "reminder_interval", str(interval))
+    set_channel_setting(ctx.db, ctx.channel_name, "reminder_text", text)
+    state._reminder_counter_by_channel[ctx.channel_name] = 0
+    await message.channel.send(
+        f"*Reminder for `{ctx.channel_name}` set — injected every **{interval}** messages. "
+        f"Use `!noReminder` to remove it.*"
+    )
+    return True
+
+
+@_command("!noreminder")
+async def _cmd_noreminder(message, content, ctx, client):
+    had = get_channel_setting(ctx.db, ctx.channel_name, "reminder_interval") is not None
+    _clear_reminder(ctx)
+    if had:
+        await message.channel.send(f"*Reminder removed for `{ctx.channel_name}`.*")
+    else:
+        await message.channel.send(f"*No reminder was set for `{ctx.channel_name}`.*")
     return True
 
 
@@ -1280,12 +1356,17 @@ async def _cmd_channel(message, content, ctx, client):
 
 @_command("!tasks")
 async def _cmd_tasks(message, content, ctx, client):
+    paused = is_autonomy_paused()
     rows = list_crontab_entries(ctx.db, status=None)
+    paused_note = ("\n⏸️ *All task firing is paused — use `!resume` to restart it.*"
+                   if paused else "")
     if not rows:
-        await message.channel.send("*No scheduled tasks for this companion.*")
+        await message.channel.send(f"*No scheduled tasks for this companion.*{paused_note}")
         return True
     now_local = local_now().replace(tzinfo=None)
     lines = ["**Scheduled Tasks**\n"]
+    if paused:
+        lines.append("⏸️ *All task firing is paused — use `!resume` to restart it.*\n")
     for row in rows:
         et = row["event_type"]
         next_fire = _compute_next_fire(et, row["when"], now_local, row.get("last_fired"))
@@ -1397,6 +1478,52 @@ async def _cmd_disabletask(message, content, ctx, client):
         await message.channel.send(f"*⏸️ Task #{tid} disabled*")
     else:
         await message.channel.send(f"*No task with id #{tid}*")
+    return True
+
+
+@_command("!pause")
+async def _cmd_pause(message, content, ctx, client):
+    # Global pause of ALL autonomous activity, for every companion:
+    #  - user-defined scheduled tasks (cron.cron_tick_task skips its tick)
+    #  - idle actions, idle notes, dream timers, and random thoughts
+    #    (idle.idle_action_tick_task skips its tick, so the minute
+    #    counters freeze in place and resume where they left off)
+    # The flag lives in registry.db (database.is_autonomy_paused), so it
+    # survives restarts. Hidden command: deliberately NOT in !help.
+    # In-progress responses and urgent input-stream events are unaffected.
+    if is_autonomy_paused():
+        await message.channel.send(
+            "*⏸️ Everything is already paused — tasks, idle actions, and dream timers are all on hold.*"
+        )
+        return True
+    set_autonomy_paused()
+    print("⏸️ autonomy paused via !pause "
+          "(scheduled tasks, idle actions, idle notes, dream timers, random thoughts)")
+    await message.channel.send(
+        "*⏸️ Paused all autonomous activity — user-defined tasks, idle actions, "
+        "idle notes, dream timers, and random thoughts are on hold.*\n"
+        "*Use `!resume` to restart them.*"
+    )
+    return True
+
+
+@_command("!resume")
+async def _cmd_resume(message, content, ctx, client):
+    # Lift the global !pause flag. Recurring tasks catch up at most one
+    # slot per tick; one-time tasks whose time passed while paused fire on
+    # the next tick. Frozen idle/dream counters simply resume counting.
+    if not is_autonomy_paused():
+        await message.channel.send(
+            "*▶️ Nothing is paused — tasks, idle actions, and dream timers are all running.*"
+        )
+        return True
+    clear_autonomy_paused()
+    print("▶️ autonomy resumed via !resume "
+          "(scheduled tasks, idle actions, idle notes, dream timers, random thoughts)")
+    await message.channel.send(
+        "*▶️ Resumed all autonomous activity — user-defined tasks, idle actions, "
+        "idle notes, dream timers, and random thoughts are running again.*"
+    )
     return True
 
 
@@ -1519,6 +1646,8 @@ async def _cmd_idlestatus(message, content, ctx, client):
              state.IDLE_NOTE_TRIGGER_ALLOW_HOUR_START,
              state.IDLE_NOTE_TRIGGER_ALLOW_HOUR_STOP),
     ]
+    if is_autonomy_paused():
+        lines.insert(1, "⏸️ **Paused** — all idle activity is on hold (`!resume` to restart)")
     await message.channel.send("\n".join(lines))
     return True
 
@@ -1585,10 +1714,12 @@ async def _cmd_channelrename(message, content, ctx, client):
         if result["messages"] > 0:
             if old_name in state.DYNAMIC_CONTEXT_FILE_LOCATIONS:
                 state.DYNAMIC_CONTEXT_FILE_LOCATIONS[new_name] = state.DYNAMIC_CONTEXT_FILE_LOCATIONS.pop(old_name)
-            if old_name in state._reference_images_by_channel:
-                state._reference_images_by_channel[new_name] = state._reference_images_by_channel.pop(old_name)
-            if old_name in state._reference_videos_by_channel:
-                state._reference_videos_by_channel[new_name] = state._reference_videos_by_channel.pop(old_name)
+            if old_name in state._reference_image_msg_by_channel:
+                state._reference_image_msg_by_channel[new_name] = state._reference_image_msg_by_channel.pop(old_name)
+            if old_name in state._reference_video_msg_by_channel:
+                state._reference_video_msg_by_channel[new_name] = state._reference_video_msg_by_channel.pop(old_name)
+            if old_name in state._reminder_counter_by_channel:
+                state._reminder_counter_by_channel[new_name] = state._reminder_counter_by_channel.pop(old_name)
             details = f"{result['messages']} messages"
             if result["settings"] > 0:
                 details += f", {result['settings']} settings"
@@ -1723,7 +1854,7 @@ async def _cmd_join(message, content, ctx, client):
 
 @_command("!joinlive")
 async def _cmd_joinlive(message, content, ctx, client):
-    await _do_join_live(message, ctx.channel_name, ctx.db)
+    await _do_join_live(message, ctx.channel_name, ctx.db, client=client)
     return True
 
 
@@ -1738,7 +1869,7 @@ async def _cmd_joinlivefrom(message, content, ctx, client):
         await message.channel.send(err)
         return True
     await _do_copy_source_copy(ctx.db, message, ctx.channel_name, source_channel)
-    await _do_join_live(message, ctx.channel_name, ctx.db)
+    await _do_join_live(message, ctx.channel_name, ctx.db, client=client)
     return True
 
 
@@ -2027,10 +2158,21 @@ async def _cmd_socialmode(message, content, ctx, client):
             clear_social_mode(_prev_focus)
         set_social_mode_focus(ctx.guild_name, ctx.channel_name)
     set_social_mode(ctx.channel_name)
+    _quiet = state.SOCIAL_AUTO_REPLY_QUIET_MINUTES
+    _auto = (
+        f" If you're the only one talking with me (nobody else has posted here in the "
+        f"last {_quiet} minutes) I'll also answer without a mention, unless your "
+        f"message is aimed at someone else."
+        if _quiet else ""
+    )
+    _auth_note = (
+        "" if (getattr(config, "AUTHORIZED_HUMAN_DISCORD_USERNAME", "") or "").strip()
+        else " ⚠️ No authorized user is configured, so anyone here can run commands."
+    )
     await message.channel.send(
-        f"*Social mode enabled for `{ctx.channel_name}` — I'll only respond to "
-        f"@mentions or direct replies in this channel. If you need my attention here, "
-        f"be sure to @mention me or reply to one of my messages directly.*"
+        f"*Social mode enabled for `{ctx.channel_name}` — I'll respond to "
+        f"@mentions and direct replies, and occasionally chime in on my own.{_auto} "
+        f"Otherwise, @mention me or reply to one of my messages directly to get my attention.{_auth_note}*"
     )
     return True
 
@@ -2044,9 +2186,82 @@ async def _cmd_nosocialmode(message, content, ctx, client):
             clear_social_mode(_focus)
         clear_social_mode_focus(ctx.guild_name)
     clear_social_mode(ctx.channel_name)
+    _authorized = (getattr(config, "AUTHORIZED_HUMAN_DISCORD_USERNAME", "") or "").strip()
+    _who = f"only to `{_authorized}`" if _authorized else "to everyone"
     await message.channel.send(
         f"*Social mode disabled for `{ctx.channel_name}` — "
-        f"I'll respond to everything in this channel (and all channels in this server) again.*"
+        f"I'll respond {_who} in this channel (and all channels in this server) again.*"
+    )
+    return True
+
+
+# --- Auto mode: hidden commands, deliberately NOT listed in !help (yet) ---
+
+_AUTO_DELAY_ARG_RE = re.compile(r"^delay\s*:\s*(\d+(?:\.\d+)?)$", re.IGNORECASE)
+
+
+def _auto_delay_range_text(delay):
+    if delay is None:
+        lo, hi = state.AUTO_DEFAULT_DELAY
+    else:
+        lo = max(state.AUTO_DELAY_FLOOR, delay - state.AUTO_DELAY_JITTER)
+        hi = max(lo, delay + state.AUTO_DELAY_JITTER)
+    return f"{lo:g}–{hi:g}"
+
+
+@_command("!automode", takes_args=True)
+async def _cmd_automode(message, content, ctx, client):
+    if not await _require_social_mode(message, ctx):
+        return True
+    parts = content.split(maxsplit=1)
+    delay = None
+    if len(parts) > 1:
+        m = _AUTO_DELAY_ARG_RE.match(parts[1].strip())
+        if not m:
+            await message.channel.send("*Usage: `!autoMode` or `!autoMode delay:n` (n in seconds).*")
+            return True
+        delay = float(m.group(1))
+        if delay.is_integer():
+            delay = int(delay)
+    set_auto_mode(ctx.channel_name, delay)
+    state._auto_suspended.discard(ctx.channel_name)
+    # If the message before this command isn't ours, start re-rolling for it
+    # (the re-roll cancels itself if we speak last, e.g. this confirmation).
+    state._auto_pending.pop(ctx.channel_name, None)
+    try:
+        async for prev in message.channel.history(limit=1, before=message):
+            if prev.author != client.user and not prev.content.strip().startswith("!"):
+                from .context import arm_auto_reroll
+                ctx.auto_mode = True
+                arm_auto_reroll(ctx, prev)
+            break
+    except Exception as e:
+        print(f"⚠️ auto mode: could not read the previous message: {e}")
+    await message.channel.send(
+        f"*Auto mode enabled for `{ctx.channel_name}`. Delay: {_auto_delay_range_text(delay)} seconds. "
+        f"`!stop` pauses it until your next message; `!noAutoMode` turns it off.*"
+    )
+    return True
+
+
+@_command("!noautomode")
+async def _cmd_noautomode(message, content, ctx, client):
+    clear_auto_mode(ctx.channel_name)
+    state._auto_pending.pop(ctx.channel_name, None)
+    state._auto_suspended.discard(ctx.channel_name)
+    await message.channel.send(f"*Auto mode disabled for `{ctx.channel_name}`.*")
+    return True
+
+
+@_command("!stop")
+async def _cmd_stop(message, content, ctx, client):
+    if not await _require_social_mode(message, ctx):
+        return True
+    state._auto_suspended.add(ctx.channel_name)
+    state._auto_pending.pop(ctx.channel_name, None)
+    await message.channel.send(
+        "*Stopped. I won't answer other bots (or re-roll in auto mode) in this channel "
+        "until your next message.*"
     )
     return True
 
@@ -2194,8 +2409,9 @@ async def _cmd_clear(message, content, ctx, client):
     # window must never fire into the freshly-cleared session. The
     # next user-driven LLM response re-arms it, as usual.
     idle._disable_random_thought_counter(ctx.db)
-    state._reference_images_by_channel.pop(ctx.channel_name, None)
-    state._reference_videos_by_channel.pop(ctx.channel_name, None)
+    state._reference_image_msg_by_channel.pop(ctx.channel_name, None)
+    state._reference_video_msg_by_channel.pop(ctx.channel_name, None)
+    state._reminder_counter_by_channel.pop(ctx.channel_name, None)
     # Drop the regen media anchor too: it may point at a Discord
     # message from the pre-clear session, and a new session must never
     # resurrect pre-clear attachments. Any post-clear media turn
@@ -2366,8 +2582,17 @@ async def _cmd_copycontextfrom(message, content, ctx, client):
     return True
 
 
-@_command("!context")
+@_command("!context", takes_args=True)
 async def _cmd_context(message, content, ctx, client):
+    parts = content.split()
+    trim_n = None
+    if len(parts) > 1:
+        if (len(parts) == 3 and parts[1].lower() == "trim"
+                and parts[2].isdigit() and int(parts[2]) > 0):
+            trim_n = int(parts[2])
+        else:
+            await message.channel.send("*Usage: `!context` or `!context trim <n>`*")
+            return True
 
     main_block, layers = build_llm_main_prompt(
         ctx.db, ctx.channel_name, memory_enabled=ctx.effective_memory, anchors_enabled=ctx.effective_anchors, social_mode=is_social_mode(ctx.channel_name),
@@ -2378,6 +2603,63 @@ async def _cmd_context(message, content, ctx, client):
         ctx.db, ctx.channel_name, main_block, context_limit=ctx.current_context_limit,
         channel_key=ctx.channel_name, model=ctx.current_text_model
     )
+
+    if trim_n is not None:
+        before = len(history)
+        if trim_n >= before:
+            await message.channel.send(
+                f"*Only {before} messages are in session context — can't trim {trim_n}. "
+                f"Use `!clear` to wipe the session.*"
+            )
+            return True
+        before_tokens = sum(msg_tokens(m, channel_key=ctx.channel_name) for m in history)
+        cursor = ctx.db.cursor()
+        # First row to keep, counting back from the newest in-context message.
+        cursor.execute(
+            "SELECT id FROM messages WHERE channel = ? ORDER BY id DESC LIMIT 1 OFFSET ?",
+            (ctx.channel_name, before - trim_n - 1)
+        )
+        row = cursor.fetchone()
+        if not row:
+            await message.channel.send("*Could not locate the trim point — nothing removed.*")
+            return True
+        # Snap forward to a real user prompt (name='system' rows are tool
+        # results / notices and must not be left orphaned at the start).
+        cursor.execute(
+            "SELECT id FROM messages WHERE channel = ? AND id >= ? AND role = 'user' "
+            "AND COALESCE(name, '') != 'system' ORDER BY id LIMIT 1",
+            (ctx.channel_name, row[0])
+        )
+        snap = cursor.fetchone()
+        if not snap:
+            await message.channel.send(
+                f"*No user message found after the trim point — nothing removed. "
+                f"Use `!clear` to wipe the session.*"
+            )
+            return True
+        cursor.execute("SELECT COUNT(*) FROM messages WHERE channel = ?", (ctx.channel_name,))
+        total_before = cursor.fetchone()[0]
+        cursor.execute(
+            "DELETE FROM messages WHERE channel = ? AND id < ?",
+            (ctx.channel_name, snap[0])
+        )
+        ctx.db.commit()
+        history = build_trimmed_history_for_payload(
+            ctx.db, ctx.channel_name, main_block, context_limit=ctx.current_context_limit,
+            channel_key=ctx.channel_name, model=ctx.current_text_model
+        )
+        after = len(history)
+        after_tokens = sum(msg_tokens(m, channel_key=ctx.channel_name) for m in history)
+        cursor.execute("SELECT COUNT(*) FROM messages WHERE channel = ?", (ctx.channel_name,))
+        total_after = cursor.fetchone()[0]
+        extra = (before - after) - trim_n
+        extra_note = f" ({extra} extra to start on a user message)" if extra > 0 else ""
+        await message.channel.send(
+            f"*✂️ Trimmed context for `{ctx.channel_name}` — Session Context: "
+            f"**{before} → {after}** messages (~{before_tokens:,} → ~{after_tokens:,} tokens). "
+            f"{total_before - total_after:,} rows removed from the DB{extra_note}.*"
+        )
+        return True
 
     output = _build_context_detailed(
         layers, history, ctx.channel_name, ctx.current_context_limit, estimate_tokens, msg_tokens
@@ -2888,12 +3170,17 @@ async def _cmd_amiauthorized(message, content, ctx, client):
     return True
 
 
+async def _require_social_mode(message, ctx):
+    """True if social mode is on here; otherwise say so and return False."""
+    if is_social_mode(ctx.channel_name):
+        return True
+    await message.channel.send("*This feature requires `!socialMode` to be active.*")
+    return False
+
+
 @_command("!reply")
 async def _cmd_reply(message, content, ctx, client):
-    if not is_social_mode(ctx.channel_name):
-        await message.channel.send(
-            f"*`!reply` only works in social mode. Enable it here with `!socialmode` first.*"
-        )
+    if not await _require_social_mode(message, ctx):
         return True
     # Find the message immediately above this command (any author). The
     # bot's response will be posted as a Discord reply to that message,
@@ -2957,6 +3244,9 @@ async def _cmd_help(message, content, ctx, client):
         "`!copyContextFrom <channel>` — erase this channel's history and copy all messages from the named channel\n"
         "`!exportChat [pathname]` — export all messages for this channel to a JSON file (omit pathname to attach it directly to the chat)\n"
         "`!regen` — regenerate the last response, or `!regen <new prompt>` to replace and resubmit\n"
+        "`!reminder <n> <text>` — inject a hidden system reminder with your text just before the prompt every n messages in this channel (not saved to history)\n"
+        "`!reminder` — show this channel's current reminder\n"
+        "`!noReminder` — remove this channel's reminder (same as `!reminder off`)\n"
         "────────────────────\n"
         "**Images**\n"
         "`!image <prompt>` — generate an image from a prompt (and optionally attached reference images)\n"
@@ -3032,7 +3322,7 @@ async def _cmd_help(message, content, ctx, client):
         "`!defaultChannel` — set this channel as default for companion-initiated actions\n"
         "`!noDefaultChannel` — clear the default channel for companion-initiated actions\n"
         "`!channelRename <old> <new>` — rename a channel in the database (migrate history after a Discord rename)\n"
-        "`!switchCompanion [default | companionName]` — set the active companion for this channel, or show current\n"
+        "`!switch [default | companionName]` — set the active companion for this channel, or show current\n"
 #        "`!amIAuthorized` — tells you whether you are the authorized user (open to everyone)\n"
 #        "`!reply` — (social mode only) reply to the last message above this command\n"
         "\n`!credits` — show remaining credits on your LLM provider and voice provider\n"

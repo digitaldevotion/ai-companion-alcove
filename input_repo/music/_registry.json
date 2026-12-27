@@ -1,0 +1,11 @@
+{
+  "name": "test_music",
+  "description": "Music awareness for your companion: knows what song is playing",
+  "note": "macOS: checks Spotify and the Music app. Windows: reads the system media session, so any app that reports to it (Spotify, Apple Music, browsers, VLC, etc.) is seen; requires the winrt packages (installed by install_deps.py, Python 3.11+). Emits an event only when the track changes or the music stops. On macOS the first run asks whether your terminal/Python may control Spotify / Music; click OK (or enable it in System Settings > Privacy & Security > Automation). Proactive events: when proactive_events is true, each track change (a different song than the last one heard) has a 1-in-proactive_event_odds chance of being sent as an urgent event so your companion reacts right away; at most one per proactive_event_cooldown_seconds.",
+  "max_recent_entries": 1,
+  "keep_in_session_history": false,
+  "interval_seconds": 10,
+  "proactive_events": true,
+  "proactive_event_odds": 10,
+  "proactive_event_cooldown_seconds": 600
+}

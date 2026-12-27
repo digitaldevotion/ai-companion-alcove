@@ -230,7 +230,7 @@ def _run_fullscreen(W, U, ui, root):
     if aware_line:
         report += [aware_line, ""]
     report += ["Next steps:"] + ["  " + t for t in NEXT_STEPS]
-    report += [f"       !switchCompanion {name}"]
+    report += [f"       !switch {name}"]
     U.scroll_page("Companion created", report, "ok", "Done")
     return 0
 
@@ -286,7 +286,7 @@ def _run_plain(root):
     print(f"  1. Paste or write your custom data files inside those directories.")
     print(f"  2. Start or restart Alcove.")
     print(f"  3. In Discord, switch this channel's companion on-demand by calling:")
-    print(f"     !switchCompanion {normalized_name}")
+    print(f"     !switch {normalized_name}")
     print()
     return 0
 

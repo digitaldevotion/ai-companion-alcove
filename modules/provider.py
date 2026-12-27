@@ -19,7 +19,8 @@ import config
 from . import debug as debug_mod
 from .database import get_db, get_channel_companion, get_channel_setting
 from .utils import (msg_tokens, msg_content_bytes, update_token_calibration,
-                    HTTP_PIN, RESPONSE_TRUNCATED_MARKER)
+                    HTTP_PIN, RESPONSE_TRUNCATED_MARKER,
+                    OPENROUTER_ATTRIBUTION)
 
 # ContentEncodingError is raised by aiohttp when a response body's
 # Content-Encoding (e.g. "br") cannot be decoded — normally prevented by
@@ -98,14 +99,21 @@ def _headers():
         **HTTP_PIN,
     }
     if provider == "openrouter":
-        headers["HTTP-Referer"] = "https://discord.com"
-        headers["X-Title"] = "Companion Bot"
+        # App attribution (see utils.py) — replaces the old discord.com
+        # referer so OpenRouter's activity log shows "Alcove", not "Discord".
+        headers.update(OPENROUTER_ATTRIBUTION)
     return headers
 
 
 def _auth_headers():
     """Minimal auth-only headers (for GET endpoints like /credits, /models)."""
-    return {"Authorization": f"Bearer {_api_key()}", **HTTP_PIN}
+    headers = {"Authorization": f"Bearer {_api_key()}", **HTTP_PIN}
+    if get_provider() == "openrouter":
+        # Attribution on GETs too — the first OpenRouter call of a session is
+        # often a credit/model check, and the hidden-app flag only takes
+        # effect when the app entry is first created (see utils.py).
+        headers.update(OPENROUTER_ATTRIBUTION)
+    return headers
 
 
 def provider_name():
@@ -143,7 +151,7 @@ def _has_multimodal_content(messages):
         c = m.get("content")
         if isinstance(c, list):
             for b in c:
-                if isinstance(b, dict) and b.get("type") in ("image_url", "input_audio"):
+                if isinstance(b, dict) and b.get("type") in ("image_url", "input_audio", "video_url"):
                     return True
     return False
 
@@ -216,6 +224,45 @@ def _cap_cache_breakpoints(messages, limit=MAX_CACHE_BREAKPOINTS):
         msg_copy["content"] = content_copy
         capped.append(msg_copy)
     return capped
+
+
+def _demote_midconversation_system(messages):
+    """Platform notices are stored as role "system" rows and loaded as
+    system messages in the middle of the conversation (see
+    database.get_recent_messages). Not every route accepts those: Anthropic's
+    API only takes system content at the top level (OpenRouter may hoist it,
+    moving the notice out of position and changing the cached system prefix),
+    and some chat templates reject or reorder it.
+
+    Unless config.SYSTEM_NOTICES_AS_SYSTEM_ROLE is on, every system message
+    after the first (the real system block) is sent as a user turn labeled as
+    a platform notice, so it can never be mistaken for the companion's own
+    speech. Copy-on-write; the caller's list is never mutated.
+    """
+    if getattr(config, "SYSTEM_NOTICES_AS_SYSTEM_ROLE", False):
+        return messages
+    out = None
+    for i, msg in enumerate(messages):
+        if i == 0 or not isinstance(msg, dict) or msg.get("role") != "system":
+            continue
+        if out is None:
+            out = list(messages)
+        content = msg.get("content")
+        label = "[Platform notice — not spoken by you or the user] "
+        if isinstance(content, list):
+            blocks = []
+            labeled = False
+            for b in content:
+                if (not labeled and isinstance(b, dict) and b.get("type") == "text"):
+                    b = dict(b)
+                    b["text"] = label + b.get("text", "")
+                    labeled = True
+                blocks.append(b)
+            new_content = blocks
+        else:
+            new_content = label + (content or "")
+        out[i] = {**msg, "role": "user", "content": new_content}
+    return out if out is not None else messages
 
 
 def _sanitize_messages(messages, model, provider):
@@ -295,7 +342,7 @@ async def chat_completion(model, messages, temperature=None, max_tokens=0,
     prov = get_provider()
     payload = {
         "model": normalize_model_id(model),
-        "messages": _sanitize_messages(messages, model, prov),
+        "messages": _sanitize_messages(_demote_midconversation_system(messages), model, prov),
         "temperature": temperature,
     }
     if top_k and top_k > 0:
@@ -419,7 +466,7 @@ async def chat_completion(model, messages, temperature=None, max_tokens=0,
                                     # until a "fits the budget" payload actually
                                     # exceeds the endpoint's context window.
                                     msg_bytes = sum(msg_content_bytes(m) for m in messages)
-                                    update_token_calibration(channel_key, msg_bytes, prompt_tokens)
+                                    update_token_calibration(channel_key, msg_bytes, prompt_tokens, model=model)
                     except (json.JSONDecodeError, ValueError) as e:
                         data = {"error": True, "status": response.status,
                                 "detail": f"invalid JSON from upstream ({e}); body: {body_text[:300]}"}
@@ -801,6 +848,15 @@ VIDEO_POLL_INTERVAL = 5          # seconds between polls
 VIDEO_POLL_MAX_ATTEMPTS = 240   # ~20 minutes max
 
 
+def _video_debug_dump(data, limit=1500):
+    """Compact, truncated JSON dump of a provider response for console logging."""
+    try:
+        text = json.dumps(data, default=str, ensure_ascii=False)
+    except Exception:
+        text = str(data)
+    return text if len(text) <= limit else text[:limit] + "…[truncated]"
+
+
 async def generate_video(prompt, model, reference_images=None, reference_videos=None,
                           seconds=None, provider_lock=None):
     """
@@ -845,15 +901,33 @@ async def _generate_video_openrouter(prompt, model, reference_images=None,
         payload["duration"] = int(seconds)
     if provider_lock:
         payload["provider"] = {"order": [provider_lock]}
-    if reference_images:
-        payload["frame_images"] = [
-            {
-                "type": "image_url",
-                "image_url": {"url": data_uri},
-                "frame_type": "first_frame",
-            }
-            for data_uri in reference_images
-        ]
+    # Reference payloads (OpenRouter video API):
+    #   - One image, no videos → frame_images first_frame (image-to-video).
+    #   - Anything else (2+ images, or any video) → everything goes in
+    #     input_references: image_url entries for images, video_url entries
+    #     for videos. Never both fields at once — OpenRouter documents that
+    #     combining frame_images with input_references is provider-specific
+    #     (some models 400, some ignore the references) — and frame_type may
+    #     appear at most once per request, so the old "every reference image
+    #     is a first_frame" shape was invalid for 2+ images anyway.
+    # Video URLs must be public https:// (video data URLs are accepted only
+    # by the two Gemini Omni models) — the fresh signed Discord CDN URLs
+    # refetched at directive time qualify. No capability pre-check: a model
+    # that rejects a modality returns a 400, which surfaces to the user via
+    # the existing non-200 handler (rejected submissions are not billed).
+    if reference_videos or (reference_images and len(reference_images) > 1):
+        refs = []
+        for data_uri in (reference_images or []):
+            refs.append({"type": "image_url", "image_url": {"url": data_uri}})
+        for vurl in (reference_videos or []):
+            refs.append({"type": "video_url", "video_url": {"url": vurl}})
+        payload["input_references"] = refs
+    elif reference_images:
+        payload["frame_images"] = [{
+            "type": "image_url",
+            "image_url": {"url": reference_images[0]},
+            "frame_type": "first_frame",
+        }]
 
     try:
         async with aiohttp.ClientSession(timeout=REQUEST_TIMEOUT) as session:
@@ -864,14 +938,17 @@ async def _generate_video_openrouter(prompt, model, reference_images=None,
             ) as response:
                 if response.status not in (200, 202):
                     body = (await response.text())[:300]
+                    print(f"❌ video submit failed (OpenRouter, model={model}): HTTP {response.status} — {body}")
                     return {"type": "error",
                             "text": f"*Video request failed ({response.status}): {body}*"}
                 data = await response.json()
     except Exception as e:
+        print(f"❌ video submit error (OpenRouter, model={model}): {type(e).__name__}: {e}")
         return {"type": "error", "text": f"*Video request failed: {e}*"}
 
     job_id = data.get("id") or data.get("generation_id")
     if not job_id:
+        print(f"❌ video submit returned no job id (OpenRouter, model={model}): {_video_debug_dump(data)}")
         return {"type": "error",
                 "text": f"*Video API returned no job id: {str(data)[:200]}*"}
 
@@ -930,6 +1007,8 @@ async def _poll_openrouter_video(job_id):
 
         if status in ("failed", "cancelled", "expired"):
             err = data.get("error") or f"Video generation {status}"
+            print(f"❌ video job {job_id} {status} (poll {attempt}) — error field: {data.get('error')!r}")
+            print(f"❌ video job {job_id} full response: {_video_debug_dump(data)}")
             return {"type": "error", "text": f"*{err}*"}
 
         if attempt % 12 == 0:
@@ -972,14 +1051,17 @@ async def _generate_video_nanogpt(prompt, model, reference_images=None,
             ) as response:
                 if response.status not in (200, 202):
                     body = (await response.text())[:300]
+                    print(f"❌ video submit failed (nanoGPT, model={model}): HTTP {response.status} — {body}")
                     return {"type": "error",
                             "text": f"*Video request failed ({response.status}): {body}*"}
                 data = await response.json()
     except Exception as e:
+        print(f"❌ video submit error (nanoGPT, model={model}): {type(e).__name__}: {e}")
         return {"type": "error", "text": f"*Video request failed: {e}*"}
 
     run_id = data.get("runId") or data.get("id")
     if not run_id:
+        print(f"❌ video submit returned no runId (nanoGPT, model={model}): {_video_debug_dump(data)}")
         return {"type": "error",
                 "text": f"*Video API returned no runId: {str(data)[:200]}*"}
 
@@ -1021,6 +1103,9 @@ async def _poll_video_status(run_id):
 
         if status in ("FAILED", "CANCELED"):
             err = inner.get("userFriendlyError") or inner.get("error") or "Video generation failed"
+            print(f"❌ video run {run_id} {status} (poll {attempt}) — "
+                  f"userFriendlyError: {inner.get('userFriendlyError')!r}, error: {inner.get('error')!r}")
+            print(f"❌ video run {run_id} full response: {_video_debug_dump(data)}")
             return {"type": "error", "text": f"*{err}*"}
 
         if attempt % 12 == 0:

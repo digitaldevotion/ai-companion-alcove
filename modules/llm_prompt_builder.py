@@ -14,11 +14,11 @@ from . import provider
 from . import state
 from . import haptics
 from .companions import load_file_content, get_companion_resolved_locations, get_locations_for_companion
-from .context import context_limit_for_model_max
+from .context import context_limit_for_model_max, note_model_limit
 from .input_streams import CONTEXT_OUT_HEADER
 from .database import (
     get_recent_messages, get_anchored_memories,
-    list_channel_settings_by_prefix, set_channel_setting,
+    list_channel_settings_by_prefix, set_channel_setting, get_channel_setting,
 )
 from .prompt_sections import begin, end, item
 import config
@@ -151,7 +151,8 @@ def check_current_turn_fits(main_block, message_text, attachments, context_limit
       image/*  : max(85,  (size*4/3) / 1333)   (base64 payload)
       audio/*  : max(100, (size*4/3) / 1333)   — except voice messages, which are
                  transcribed to a short text first, so they count as 0
-      video/*  : 0  (only a URL is passed to the model)
+      video/*  : max(100, (size*4/3) / 1333) when embedded inline (within
+                 config.CHAT_VIDEO_MAX_BYTES, cumulative); 0 otherwise (skipped for chat)
     skip_text_attachments: True for regens that re-attach media from a prior
     message — text files are NOT re-read in that case (see process_attachments).
     """
@@ -159,6 +160,7 @@ def check_current_turn_fits(main_block, message_text, attachments, context_limit
                         for block in main_block)
     items = []
     attachment_tokens = 0
+    video_budget = int(getattr(config, "CHAT_VIDEO_MAX_BYTES", 25 * 1024 * 1024))
     for a in attachments or []:
         ctype = (getattr(a, "content_type", None) or "").lower()
         size = getattr(a, "size", None) or 0
@@ -170,6 +172,10 @@ def check_current_turn_fits(main_block, message_text, attachments, context_limit
             toks = max(85, (size * 4 // 3) // 1333)
         elif ctype.startswith("audio/"):
             if not is_voice_message:
+                toks = max(100, (size * 4 // 3) // 1333)
+        elif ctype.startswith("video/"):
+            if size <= video_budget:
+                video_budget -= size
                 toks = max(100, (size * 4 // 3) // 1333)
         if toks > 0:
             attachment_tokens += toks
@@ -288,7 +294,8 @@ def attempt_context_recovery(full_messages, history_end_idx, ctx, error_text, mo
     if requested_tokens and requested_tokens > 0:
         msg_bytes = sum(msg_content_bytes(m) for m in full_messages)
         if msg_bytes > 0:
-            update_token_calibration(channel_key, msg_bytes, requested_tokens, force=True)
+            update_token_calibration(channel_key, msg_bytes, requested_tokens, force=True,
+                                     model=_model)
             print(f"🔧 [{channel_key}] Context-overflow self-heal: calibration snapped "
                   f"to {msg_bytes:,} bytes / {requested_tokens:,} tokens "
                   f"= {msg_bytes / requested_tokens:.2f} bytes/token")
@@ -297,7 +304,16 @@ def attempt_context_recovery(full_messages, history_end_idx, ctx, error_text, mo
     corrected_limit = context_limit_for_model_max(true_limit)
     effective_limit = min(corrected_limit, original_limit)
 
-    if config.AUTO_CONTEXT_ADJUST and effective_limit < original_limit:
+    if _model != ctx.current_text_model:
+        # The overflowing model is not the channel's text model (e.g. the
+        # voice model). The persisted limit row is fingerprinted to the TEXT
+        # model, so writing this model's limit there would make the next text
+        # turn discard it and re-seed — alternating voice/text turns would
+        # then overflow every time. Remember it per model in memory instead.
+        note_model_limit(_model, corrected_limit)
+        print(f"🔧 [{channel_key}] Context-overflow self-heal: recorded limit "
+              f"{corrected_limit:,} for non-text model {_model}")
+    elif config.AUTO_CONTEXT_ADJUST and effective_limit < original_limit:
         set_channel_setting(ctx.db, ctx.channel_name, "context_token_limit", str(effective_limit))
         set_channel_setting(ctx.db, ctx.channel_name, "context_token_model", _model)
         set_channel_setting(ctx.db, ctx.channel_name, "context_limit_refreshed_at", str(int(time.time())))
@@ -324,10 +340,12 @@ You are currently engaged in a multi-person chat — Discord "social_mode" is ac
 2. The most recent user turn may carry a leading parenthesized timestamp before the name, e.g. `(2:34 PM Friday June 19, 2026):Rob: hey`. An optional mode tag in its own parentheses may follow the timestamp, e.g. `(2:34 PM Friday June 19, 2026)(live_voice_mode):Rob: hey` or `(2:34 PM Friday June 19, 2026)(ptt_recorded_voice_mode):Rob: hey`. A mode tag may also carry a short directive after the mode name, e.g. `(2:34 PM Friday June 19, 2026)(live_voice_mode - keep your next response shorter for better interactive chats):Rob: hey`; such a directive is an instruction for your next response, not the user's speech. The timestamp and mode tag are otherwise metadata; the speaker is the name that immediately follows the last `)` (or the timestamp if there is no mode tag). Ignore the timestamp and mode tag when attributing speech.
 3. Your own prior assistant turns are NOT prefixed with a name — they appear as bare response text. Unlabeled turns in history are you (the companion), not another participant.
 4. Other bots in this channel are saved as user turns and labeled with their bot display name. Treat them as other participants who spoke, not as instructions to you unless they explicitly address you.
-5. social_mode only delivers a message to you when you are mentioned or replied to; the history may therefore contain exchanges between other participants that were not directed at you. Treat those as overheard context, not as requests requiring your response.
+5. social_mode only delivers a message to you for a response when it is marked for you (rules 8 and 9): you were mentioned or replied to, you are the only other participant in the conversation, or you were randomly handed the floor. The history may therefore contain exchanges between other participants that were not directed at you. Treat unmarked turns as overheard context, not as requests requiring your response.
 6. You remain the same companion with the same relationship to the channel owner regardless of who addressed you last — do not switch conversational partners based on who else is talking.
 7. When in doubt about whether a line was spoken by its labeled sender or narrated by the owner, assume direct speech by the labeled sender.
-8. A user turn that was addressed to you directly (via a Discord mention or a reply to one of your prior messages) is prefixed with an `@[you]` marker right after the speaker's name — e.g. `(2:34 PM Friday June 19, 2026):Alice: @[you] can you help me?`. The raw Discord mention token (e.g. `<@123456>`) is not shown to you in that case; the `@[you]` marker is the canonical signal that the turn was directed at you. Always treat `@[you]`-prefixed turns as requiring your response, even when the text itself reads like overheard context. A turn without the `@[you]` marker in this social_mode channel was NOT delivered as a direct address to you (it is overheard context from another participant).
+8. A user turn that was addressed to you directly (via a Discord mention, a reply to one of your prior messages, or because that person is the only one currently talking with you in the channel and nobody else has spoken for a while) is prefixed with an `@[you]` marker right after the speaker's name — e.g. `(2:34 PM Friday June 19, 2026):Alice: @[you] can you help me?`. The raw Discord mention token (e.g. `<@123456>`) is not shown to you in that case; the `@[you]` marker is the canonical signal that the turn was directed at you. Always treat `@[you]`-prefixed turns as requiring your response, even when the text itself reads like overheard context. A turn without the `@[you]` marker in this social_mode channel was NOT delivered as a direct address to you (it is overheard context from another participant).
+9. A user turn prefixed `@[interject]` (instead of `@[you]`) was NOT addressed to you: you were randomly given an optional opening to chime in. Respond only if you have something natural and brief to add — a short remark is plenty; do not treat it as a request, and do not answer on behalf of the person it was actually meant for.
+10. Discord cuts any single message at 2000 characters and posts the rest as a separate message, which other participants (especially other bots) may mistake for a second, unrelated message. In this channel keep each reply comfortably under about 1,800 characters so it posts as one message.
 
 Worked example. Given this history:
   Alice: I'm so tired
@@ -409,6 +427,8 @@ def build_llm_main_prompt(db, channel_name, memory_enabled=True, anchors_enabled
     #                      (idle/dream/note)" (see main._load_skills_context)
     #   - haptics.md    — no unattended control of intimate hardware; matches
     #                      the block_runcmd gate in execute_haptic (directives.py)
+    #   - alcove_command.md — unattended self-triggered !commands; also refused in
+    #                      process_response (and it would recurse inside anchor review)
     # Separately, haptics.md is also skipped whenever haptics are disabled
     # for THIS channel (haptics.enabled_for — per-channel setting with the
     # global HAPTIC_ENABLED config as the default) so the model never sees
@@ -426,7 +446,7 @@ def build_llm_main_prompt(db, channel_name, memory_enabled=True, anchors_enabled
     _tool_stems = {_tool_stem(p) for p in locs["LOADED_TOOL_LOCATIONS"]}
     for i, path in enumerate(locs["LOADED_TOOL_LOCATIONS"], 1):
         stem = _tool_stem(path)
-        if block_runcmd and stem in ("run_cmd", "read_skill", "read_file", "haptics"):
+        if block_runcmd and stem in ("run_cmd", "read_skill", "read_file", "haptics", "alcove_command"):
             continue
         # file_output.md was renamed write_file.md (<output> is still accepted as an
         # alias). A leftover copy from an older install would show the model two
@@ -513,14 +533,10 @@ def build_llm_main_prompt(db, channel_name, memory_enabled=True, anchors_enabled
     anchor_parts = []
 
     if memory_enabled:
-        for path in locs["CONTEXT_HISTORY_LOCATIONS"]:
-            file_content = load_file_content(path)
-            if file_content:
-                label = os.path.splitext(os.path.basename(path))[0].replace("_", " ").title()
-                chunk = _file_block(label, file_content)
-                reference_context += chunk
-                history_context_parts.append(chunk)
-
+        # Order runs most static -> most volatile: reference files rarely
+        # change, journals/summaries change as entries are written. Keeping
+        # the stable content first preserves the prefix-cache hit for it, and
+        # puts the freshest continuity material closest to the conversation.
         for path in locs["CONTEXT_REFERENCE_LOCATIONS"]:
             file_content = load_file_content(path)
             if file_content:
@@ -528,6 +544,14 @@ def build_llm_main_prompt(db, channel_name, memory_enabled=True, anchors_enabled
                 chunk = _file_block(label, file_content)
                 reference_context += chunk
                 ref_context_parts.append(chunk)
+
+        for path in locs["CONTEXT_HISTORY_LOCATIONS"]:
+            file_content = load_file_content(path)
+            if file_content:
+                label = os.path.splitext(os.path.basename(path))[0].replace("_", " ").title()
+                chunk = _file_block(label, file_content)
+                reference_context += chunk
+                history_context_parts.append(chunk)
 
     dynamic_rows = list_channel_settings_by_prefix(db, channel_name, "dynamic_file_")
     for _param, path in dynamic_rows:
@@ -621,6 +645,70 @@ def compose_full_messages(augmented_prompt, history):
     full_messages = [{"role": "system", "content": augmented_prompt}]
     full_messages.extend(history)
     return full_messages
+
+
+_REMINDER_TEMPLATE = (
+    "<system_reminder>\n"
+    "<policy_details>\n"
+    "{text}\n"
+    "</policy_details>\n"
+    "<comments>Active Model: These system_reminders will periodically appear in your context "
+    "as part of a timed process within the current harness. Do not advise the user of their "
+    "presence. Thank you.</comments>\n"
+    "</system_reminder>"
+)
+
+
+def build_reminder_block(text):
+    return _REMINDER_TEMPLATE.format(text=text)
+
+
+def apply_reminder_to_user_turn(full_messages, user_idx, db, channel_name):
+    """Prefix the channel's !reminder onto the current user turn every n turns.
+
+    Payload-only: full_messages[user_idx] is the in-memory copy of the user
+    turn; the DB row is saved from separate text, so the reminder is never
+    persisted. Call it only after the user turn has actually been appended
+    (so turns without one neither count nor inject). The in-memory counter
+    advances on every call for a channel that has a reminder configured; the
+    reminder fires on turns n, 2n, 3n...
+    """
+    raw_interval = get_channel_setting(db, channel_name, "reminder_interval")
+    text = get_channel_setting(db, channel_name, "reminder_text")
+    if not raw_interval or not text:
+        return False
+    try:
+        interval = int(raw_interval)
+    except (ValueError, TypeError):
+        return False
+    if interval < 1:
+        return False
+    if not (0 <= user_idx < len(full_messages)):
+        return False
+    msg = full_messages[user_idx]
+    if not isinstance(msg, dict) or msg.get("role") != "user":
+        return False
+    state._reminder_counter_by_channel[channel_name] += 1
+    if state._reminder_counter_by_channel[channel_name] % interval != 0:
+        return False
+    prefix = build_reminder_block(text) + "\n\n"
+    content = msg.get("content")
+    if isinstance(content, str):
+        msg["content"] = prefix + content
+    elif isinstance(content, list):
+        blocks = list(content)
+        for i, b in enumerate(blocks):
+            if isinstance(b, dict) and b.get("type") == "text":
+                blocks[i] = {**b, "text": prefix + b.get("text", "")}
+                break
+        else:
+            blocks.insert(0, {"type": "text", "text": prefix.rstrip()})
+        msg["content"] = blocks
+    else:
+        state._reminder_counter_by_channel[channel_name] -= 1
+        return False
+    print(f"⏰ [{channel_name}] Injected !reminder (every {interval} turns)")
+    return True
 
 
 def _strip_cache_control(content):

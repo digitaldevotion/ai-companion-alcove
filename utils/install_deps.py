@@ -21,6 +21,12 @@ import threading
 import time
 import urllib.error as _urlerr
 import urllib.request as _urlreq
+import warnings
+
+# urllib3 (pulled in transitively by chromadb -> requests) warns when the
+# optional PySocks package is missing. Alcove never uses SOCKS proxies, so
+# the warning is noise. Matched by message so urllib3 isn't imported here.
+warnings.filterwarnings("ignore", message=r"SOCKS support in urllib3")
 
 # ── Auto-activate ~/alcove-env (macOS / Linux / Windows) ────────────
 if not os.environ.get("VIRTUAL_ENV") and sys.prefix == sys.base_prefix:
@@ -315,6 +321,31 @@ DEPENDENCIES = [
     ("cron-descriptor", "cron_descriptor", "Human-readable cron descriptions (task schedules)", False),
     ("buttplug", "buttplug", "Haptic client library (device control) for Intiface", False),
 ]
+
+# Windows-only packages. Checked and installed ONLY when running on Windows;
+# on macOS / Linux they are not listed, checked or installed. The winrt
+# packages need Python 3.11+ and are used by the input_repo/test_music agent
+# to read the Windows system media session (Spotify, Apple Music, browsers...).
+WINDOWS_ONLY_DEPENDENCIES = [
+    ("winrt-runtime", "winrt.runtime", "Windows Runtime bridge (music input agent)", False),
+    ("winrt-Windows.Media.Control", "winrt.windows.media.control", "Windows media session API (music input agent)", False),
+    ("winrt-Windows.Foundation", "winrt.windows.foundation", "Windows Foundation types (music input agent)", False),
+    ("winrt-Windows.Foundation.Collections", "winrt.windows.foundation.collections", "Windows collection types (music input agent)", False),
+]
+_WINRT_MIN_PYTHON = (3, 11)
+
+
+def active_dependencies():
+    """DEPENDENCIES plus the Windows-only extras when running on Windows."""
+    deps = list(DEPENDENCIES)
+    if os.name == "nt":
+        if sys.version_info >= _WINRT_MIN_PYTHON:
+            deps += WINDOWS_ONLY_DEPENDENCIES
+        else:
+            print(f"note: winrt packages (music input agent) need Python "
+                  f"{_WINRT_MIN_PYTHON[0]}.{_WINRT_MIN_PYTHON[1]}+; skipping on "
+                  f"{sys.version.split()[0]}", file=sys.stderr)
+    return deps
 
 
 # TEMPORARY: install spec for the pycord PR #3159 build (`fix/voice-rec-2`,
@@ -1252,7 +1283,7 @@ def main(fix_scripts=False):
         ok, action = _ensure_pycord_fix(force_repair=False)
         _record_pycord(ok, action, _PYCORD_PR_SPEC)
 
-    for pip_name, import_name, description, required in DEPENDENCIES:
+    for pip_name, import_name, description, required in active_dependencies():
         tag = _tag(required)
         pip_base, pinned_ver = parse_pin(pip_name)
 

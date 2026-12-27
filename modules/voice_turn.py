@@ -20,6 +20,7 @@ from .llm_prompt_builder import (
     _is_context_overflow_error, _is_error_response, attempt_context_recovery,
     build_llm_main_prompt, build_trimmed_history_for_payload, compose_full_messages,
     get_ai_response, get_image_response, get_video_response, retrim_history_for_tool_round,
+    apply_reminder_to_user_turn,
 )
 from .search import inject_search_context
 from .tool_rounds import ToolRounds
@@ -28,7 +29,7 @@ from .voice import ElevenLabsError, speech_to_text, text_to_speech
 from .voice_utils import TTSTypingIndicator
 
 
-async def process_live_voice_utterance(wav_bytes, member, channel_name, text_channel):
+async def process_live_voice_utterance(wav_bytes, member, channel_name, text_channel, client=None):
     session = state.LIVE_VOICE_SESSION
     if session is None or not session.is_active():
         return
@@ -483,18 +484,33 @@ async def process_live_voice_utterance(wav_bytes, member, channel_name, text_cha
                 "role": "user",
                 "content": f"({time_str} {day_name} {date_str}){_mode_tag}:{member_name}: {transcript}"
             })
+            # !reminder: periodic reminder prefixed onto this user turn
+            # (payload only — never saved to the DB).
+            apply_reminder_to_user_turn(
+                full_messages, len(full_messages) - 1, ctx.db, channel_name)
 
         # Image handler for <createimage> directives. Uses the channel's
         # image model — independent of the voice/text model choice.
-        _ref_imgs = state._reference_images_by_channel.get(channel_name)
+        # Reference media are POINTERS (channel -> (channel_id, message_id)),
+        # refetched on demand with fresh signed URLs only when a
+        # use="reference" directive actually fires; a missing/deleted
+        # message resolves to [] with one console warning (never an error).
+        from .attachments import resolve_reference_media
+        _ref_img_ptr = state._reference_image_msg_by_channel.get(channel_name)
         async def channel_image_handler(prompt, reference_images=None):
-            refs = reference_images if reference_images is not None else _ref_imgs
+            refs = reference_images
+            if refs is None and _ref_img_ptr is not None:
+                refs = await resolve_reference_media(client, _ref_img_ptr, "image")
             return await get_image_response(prompt, model=ctx.current_image_model, reference_images=refs, provider_lock=ctx.current_image_provider_lock)
 
-        _ref_vids = state._reference_videos_by_channel.get(channel_name)
+        _ref_vid_ptr = state._reference_video_msg_by_channel.get(channel_name)
         async def channel_video_handler(prompt, reference_images=None, reference_videos=None, seconds=None):
-            refs_img = reference_images if reference_images is not None else _ref_imgs
-            refs_vid = reference_videos if reference_videos is not None else _ref_vids
+            refs_img = reference_images
+            if refs_img is None and _ref_img_ptr is not None:
+                refs_img = await resolve_reference_media(client, _ref_img_ptr, "image")
+            refs_vid = reference_videos
+            if refs_vid is None and _ref_vid_ptr is not None:
+                refs_vid = await resolve_reference_media(client, _ref_vid_ptr, "video")
             return await get_video_response(prompt, model=ctx.current_video_model, reference_images=refs_img, reference_videos=refs_vid, seconds=seconds, provider_lock=ctx.current_video_provider_lock)
 
         # Pre-flight context enforcement (parity with main.py and the idle
@@ -578,6 +594,7 @@ async def process_live_voice_utterance(wav_bytes, member, channel_name, text_cha
             active_companion=ctx.active_companion, send_func=safe_send, channel_name=channel_name,
             delivered_videos=delivered_videos, anchor_review_ctx=ctx,
             send_text_inline=False, execute_tools=not summary,
+            client=client,
         )
         had_journal_write |= journal_write
         return results

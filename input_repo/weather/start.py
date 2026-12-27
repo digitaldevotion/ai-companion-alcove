@@ -29,10 +29,43 @@ OUTPUT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 DEFAULT_INTERVAL_SECONDS = 1800
 
-# Severe-weather alert thresholds (checked every tick).
-HIGH_WIND_MPH = 45
-EXTREME_HEAT_F = 105   # feels-like
-EXTREME_COLD_F = 0     # feels-like
+DEFAULT_UNITS = "imperial"
+
+# Per-system API parameters, display labels, output keys, and severe-weather
+# alert thresholds (checked every tick). Metric thresholds are the equivalents
+# of the imperial ones. Heat/cold thresholds apply to feels-like temperature.
+UNIT_SYSTEMS = {
+    "imperial": {
+        "temperature_unit": "fahrenheit",
+        "wind_speed_unit": "mph",
+        "precipitation_unit": "inch",
+        "temp_label": "F",
+        "wind_label": "mph",
+        "temp_key": "temp_f",
+        "feels_key": "feels_like_f",
+        "wind_key": "wind_mph",
+        "precip_key": "precipitation_in",
+        "high_wind": 45,
+        "blizzard_wind": 35,
+        "extreme_heat": 105,
+        "extreme_cold": 0,
+    },
+    "metric": {
+        "temperature_unit": "celsius",
+        "wind_speed_unit": "kmh",
+        "precipitation_unit": "mm",
+        "temp_label": "C",
+        "wind_label": "km/h",
+        "temp_key": "temp_c",
+        "feels_key": "feels_like_c",
+        "wind_key": "wind_kmh",
+        "precip_key": "precipitation_mm",
+        "high_wind": 72,
+        "blizzard_wind": 56,
+        "extreme_heat": 40.6,
+        "extreme_cold": -17.8,
+    },
+}
 CLEAR_TICKS_TO_REARM = 2
 
 # In-memory alert state. An urgent event fires only when severity rises above
@@ -118,6 +151,49 @@ def load_location_override():
 
 
 LOCATION_OVERRIDE = load_location_override()
+
+
+def add_default_units(registry_path, registry):
+    """Write the default "units" setting into _registry.json so it is discoverable."""
+    registry["units"] = DEFAULT_UNITS
+    tmp_path = registry_path + ".tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(registry, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp_path, registry_path)
+    except OSError as exc:
+        print(f"warning: could not add default units to {registry_path} ({exc})", file=sys.stderr)
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+
+
+def load_units():
+    registry_path = os.path.join(OUTPUT_DIR, "_registry.json")
+    try:
+        with open(registry_path, "r", encoding="utf-8") as f:
+            registry = json.load(f)
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"warning: could not read units from {registry_path} ({exc}); using {DEFAULT_UNITS}", file=sys.stderr)
+        return DEFAULT_UNITS
+    if not isinstance(registry, dict):
+        return DEFAULT_UNITS
+    if "units" not in registry:
+        add_default_units(registry_path, registry)
+        return DEFAULT_UNITS
+    units = registry["units"]
+    if units is None or (isinstance(units, str) and not units.strip()):
+        return DEFAULT_UNITS
+    if not isinstance(units, str) or units.strip().lower() not in UNIT_SYSTEMS:
+        print(f"warning: invalid units {units!r} in {registry_path} (expected 'imperial' or 'metric'); using {DEFAULT_UNITS}", file=sys.stderr)
+        return DEFAULT_UNITS
+    return units.strip().lower()
+
+
+UNITS = load_units()
+U = UNIT_SYSTEMS[UNITS]
 COORDINATE_RE = re.compile(r"^(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)$")
 _RESOLVED_OVERRIDE = None
 
@@ -293,18 +369,18 @@ def get_weather(lat, lon):
             "latitude": lat,
             "longitude": lon,
             "current": "temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,wind_speed_10m",
-            "temperature_unit": "fahrenheit",
-            "wind_speed_unit": "mph",
-            "precipitation_unit": "inch",
+            "temperature_unit": U["temperature_unit"],
+            "wind_speed_unit": U["wind_speed_unit"],
+            "precipitation_unit": U["precipitation_unit"],
         }
     )
     data = http_get_json(f"https://api.open-meteo.com/v1/forecast?{params}")
     return data["current"]
 
 
-def describe_conditions(weather_code, wind_mph):
+def describe_conditions(weather_code, wind):
     conditions = WMO_CONDITIONS.get(weather_code, "unknown conditions")
-    if "snow" in conditions and wind_mph >= 35:
+    if "snow" in conditions and wind >= U["blizzard_wind"]:
         return "blizzard conditions"
     return conditions
 
@@ -312,23 +388,23 @@ def describe_conditions(weather_code, wind_mph):
 def classify_severity(current):
     """Return (rank, label) for the worst severe condition, or (0, None)."""
     code = current["weather_code"]
-    wind_mph = current["wind_speed_10m"]
+    wind = current["wind_speed_10m"]
     feels = current["apparent_temperature"]
     found = []
     if code in (96, 99):
         found.append((3, "thunderstorm with hail"))
     elif code == 95:
         found.append((2, "thunderstorm"))
-    if describe_conditions(code, wind_mph) == "blizzard conditions":
+    if describe_conditions(code, wind) == "blizzard conditions":
         found.append((3, "blizzard conditions"))
     if code in (66, 67):
         found.append((2, "freezing rain"))
-    if wind_mph >= HIGH_WIND_MPH:
-        found.append((2, f"damaging winds ({round(wind_mph)} mph)"))
-    if feels >= EXTREME_HEAT_F:
-        found.append((2, f"extreme heat (feels like {round(feels)}F)"))
-    if feels <= EXTREME_COLD_F:
-        found.append((2, f"extreme cold (feels like {round(feels)}F)"))
+    if wind >= U["high_wind"]:
+        found.append((2, f"damaging winds ({round(wind)} {U['wind_label']})"))
+    if feels >= U["extreme_heat"]:
+        found.append((2, f"extreme heat (feels like {round(feels)}{U['temp_label']})"))
+    if feels <= U["extreme_cold"]:
+        found.append((2, f"extreme cold (feels like {round(feels)}{U['temp_label']})"))
     if not found:
         return 0, None
     return max(found, key=lambda item: item[0])
@@ -352,7 +428,7 @@ def should_alert(rank):
 def build_event():
     loc = resolve_location()
     current = get_weather(loc["lat"], loc["lon"])
-    wind_mph = current["wind_speed_10m"]
+    wind = current["wind_speed_10m"]
 
     event = {
         "channel": CHANNEL,
@@ -360,12 +436,12 @@ def build_event():
         "timestamp": now_iso(),
         "data": {
             "location": loc["location"],
-            "temp_f": round(current["temperature_2m"]),
-            "feels_like_f": round(current["apparent_temperature"]),
+            U["temp_key"]: round(current["temperature_2m"]),
+            U["feels_key"]: round(current["apparent_temperature"]),
             "humidity_pct": round(current["relative_humidity_2m"]),
-            "wind_mph": round(wind_mph),
-            "precipitation_in": current["precipitation"],
-            "conditions": describe_conditions(current["weather_code"], wind_mph),
+            U["wind_key"]: round(wind),
+            U["precip_key"]: current["precipitation"],
+            "conditions": describe_conditions(current["weather_code"], wind),
         },
         "note": NOTE,
     }
@@ -393,7 +469,7 @@ def run_once():
     path = write_event(event)
     data = event["data"]
     tag = " URGENT" if event["wake"] == URGENT_WAKE else ""
-    print(f"[{event['timestamp']}]{tag} {data['location']}: {data['temp_f']}F, {data['conditions']} -> {os.path.basename(path)}")
+    print(f"[{event['timestamp']}]{tag} {data['location']}: {data[U['temp_key']]}{U['temp_label']}, {data['conditions']} -> {os.path.basename(path)}")
 
 
 def main():

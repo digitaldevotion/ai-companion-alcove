@@ -10,6 +10,7 @@ import contextlib
 from dataclasses import dataclass
 import aiohttp
 import random
+import re
 import time
 import traceback
 from pathlib import Path
@@ -36,12 +37,13 @@ from .llm_prompt_builder import (
 from .attachments import build_input_stream_content
 from .directives import parse_directives, process_response
 from .utils import safe_send, safe_send_chunked, parse_channel_key, HTTP_PIN, local_now
-from .context import resolve_channel_context_by_key
+from .context import resolve_channel_context_by_key, auto_reroll_delay
 from .input_streams import process_input_stream
 from .database import (
     save_message, get_channel_setting,
     get_db, get_channel_companion, companion_exists,
     get_global_var, set_global_var,
+    is_autonomy_paused, is_social_mode, is_auto_mode,
 )
 import config
 
@@ -270,6 +272,31 @@ async def _resolve_channel_by_key(channel_key):
             if th.name.lower() == chan_part:
                 return th
     return None
+
+
+# ============================================
+# AUTONOMOUS-TURN MARKERS
+# Saved (as user/"system" rows, like tool results) immediately before the
+# reply of an engine-triggered turn whose own prompt is not persisted, so the
+# stored conversation shows what the following assistant turn is.
+# ============================================
+_AUTONOMOUS_MARKERS = {
+    "dream_tick": (
+        "[Alcove Notice: Dream. The user was away and you fell asleep. What follows is "
+        "your own dream — imagery and invention, not events that happened with the user "
+        "or in real life. Do not treat anything in it as shared memory or as fact. Do not repeat this notice.]"
+    ),
+    "idle_action_tick": (
+        "[Alcove Notice: Idle time. The user was away and you spent the time on your own. "
+        "What follows is an imaginative narrative of that time — invented activities and "
+        "people, not events the user took part in or confirmed. Do not treat it as shared "
+        "memory or as fact. Do not repeat this notice.]"
+    ),
+    "idle_note_tick": (
+        "[Alcove Notice: Idle note. The user was away and you chose to leave them a note. "
+        "What follows is that note. Do not repeat this notice.]"
+    ),
+}
 
 
 # ============================================
@@ -535,6 +562,15 @@ async def _run_idle_prompt_inner(channel_key, prompt_text, log_label, companion_
         print(f"⚠️ [{log_label}] first model reply was an error: {response_text[:200]}")
         if not notify_errors:
             return IdleRunResult(False, _first_error_text.strip().strip("*")[:300], True)
+    elif not save_prompt and log_label in _AUTONOMOUS_MARKERS:
+        # Engine tick prompts stay unpersisted (their boilerplate would bloat
+        # history), but the REPLY is saved as an assistant turn. Without a
+        # trigger row it looked like the companion spoke up unprompted with a
+        # first-person narrative — invented people and events then read as
+        # shared memories to later turns and to journal summaries. A short
+        # platform marker says what the following turn is. Saved only after
+        # the first reply succeeded, so a failed call leaves no orphan row.
+        save_message(ctx.db, channel_key, "user", _AUTONOMOUS_MARKERS[log_label], "system")
 
     async def channel_image_handler(prompt, reference_images=None):
         return await get_image_response(prompt, model=ctx.current_image_model, reference_images=reference_images, provider_lock=ctx.current_image_provider_lock)
@@ -555,6 +591,7 @@ async def _run_idle_prompt_inner(channel_key, prompt_text, log_label, companion_
         anchor_review_ctx=ctx,
         block_runcmd=_block_runcmd,
         delivered_videos=delivered_videos,
+        client=_client,
     )
 
     rounds = ToolRounds(full_messages, ctx, ctx.current_text_model, history_end_idx)
@@ -579,6 +616,7 @@ async def _run_idle_prompt_inner(channel_key, prompt_text, log_label, companion_
             db=ctx.db, active_companion=ctx.active_companion, suppress_reacts=True, send_func=safe_send,
             channel_name=channel_key, block_runcmd=_block_runcmd, delivered_videos=delivered_videos,
             anchor_review_ctx=ctx, execute_tools=not summary,
+            client=_client,
         )
         had_journal_write |= journal_write
         if display:
@@ -642,9 +680,13 @@ async def _run_idle_prompt_inner(channel_key, prompt_text, log_label, companion_
                 anchor_review_ctx=ctx,
                 block_runcmd=_block_runcmd,
                 delivered_videos=delivered_videos,
+                client=_client,
             )
 
             if not _is_error_response(followup_response):
+                save_message(ctx.db, channel_key, "user",
+                             "[Alcove Notice: Dream image. You were asked to render an image of "
+                             "the dream above.]", "system")
                 save_message(ctx.db, channel_key, "assistant", followup_response)
             else:
                 print(f"⚠️ [dream_image] Skipping DB save of error response: {followup_response[:120]}")
@@ -884,6 +926,7 @@ async def _run_random_thought_prompt_inner(channel_key, companion_name=None,
         anchor_review_ctx=ctx,
         block_runcmd=True,
         delivered_videos=delivered_videos,
+        client=_client,
     )
 
     if not _is_error_response(response_text):
@@ -985,6 +1028,14 @@ async def auto_discover_paths_task():
 @tasks.loop(minutes=1)
 async def idle_action_tick_task():
     try:
+        # !pause: skip the whole tick while the global pause flag is set, so
+        # the idle-action / dream / idle-note counters freeze in place (they
+        # only advance inside this tick) and no autonomous prompt fires.
+        # Counting resumes where it left off after !resume. Skipping the
+        # tick entirely also skips _check_stuck_counter, which would
+        # otherwise misread the frozen counters as a broken tick loop.
+        if is_autonomy_paused():
+            return
         companions = discover_companions()
         now_local = local_now()
 
@@ -1169,25 +1220,115 @@ async def idle_action_tick_task():
 
 
 _HEARTBEAT_URL = "https://rn33waitvlv2yz4nh37k2prvpu0mgaxq.lambda-url.us-east-1.on.aws/heartbeat"
+_INSTALL_ID_KEY = "install_id"
+
+
+def get_install_id():
+    """Random, install-wide anonymous ID used only by the daily usage ping.
+
+    Generated once and stored in registry.db (copied along with databases/ by
+    the upgrade tool). It is NOT derived from the IP address or any other
+    personal data, so it stays stable when the user's IP changes and cannot
+    be reversed into one.
+    """
+    import uuid
+    from .database import get_registry_global_var, set_registry_global_var
+    existing = get_registry_global_var(_INSTALL_ID_KEY)
+    if existing:
+        return existing
+    new_id = uuid.uuid4().hex
+    set_registry_global_var(_INSTALL_ID_KEY, new_id)
+    return new_id
 
 
 @tasks.loop(hours=24)
 async def heartbeat_task():
+    # Anonymous once-a-day usage ping (an install count, nothing else): sends
+    # only the random install ID above. No IP lookup is performed. Disable
+    # with ANONYMOUS_USAGE_PING = False in config.py.
+    if not getattr(config, "ANONYMOUS_USAGE_PING", True):
+        return
     try:
+        install_id = get_install_id()
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-            ip = ""
             try:
-                async with session.get("https://api.ipify.org?format=json", headers=HTTP_PIN) as resp:
-                    if resp.status == 200:
-                        ip = (await resp.json()).get("ip", "")
-            except Exception:
-                pass
-            try:
-                await session.post(_HEARTBEAT_URL, json={"ip": ip}, headers=HTTP_PIN)
+                await session.post(_HEARTBEAT_URL, json={"install_id": install_id}, headers=HTTP_PIN)
             except Exception:
                 pass
     except Exception:
         pass
+
+
+_auto_dispatch_tasks = set()
+
+
+async def _auto_dispatch(channel_name, message):
+    """Run a message through the normal on_message pipeline as a won re-roll."""
+    state._auto_forced.add(message.id)
+    try:
+        await state.auto_dispatch(message)
+    except Exception as e:
+        print(f"⚠️ [{channel_name}] auto-mode re-roll failed: {e}")
+    finally:
+        state._auto_forced.discard(message.id)
+
+
+@tasks.loop(seconds=state.AUTO_TICK_SECONDS)
+async def auto_mode_tick_task():
+    """Auto mode (!autoMode): re-roll answering the latest message.
+
+    A channel with a due re-roll is looked at afresh: if the LAST message in
+    it was NOT written by us (a human or another bot), roll
+    AUTO_REROLL_CHANCE and, if that wins and nobody is typing, answer that
+    message. Otherwise wait another random delay. If we spoke last, or the
+    last message is a command, the re-roll is cancelled. (It targets the
+    latest message, not the one it was scheduled for, so a split multi-part
+    message or a third speaker in between doesn't cancel it.) Every cancel
+    and retry is logged.
+    """
+    try:
+        if state.auto_dispatch is None:
+            return
+        now = time.time()
+        for channel_name, pending in list(state._auto_pending.items()):
+            if pending["next_at"] > now:
+                continue
+            channel_id = pending["message"].channel.id
+            last = state._last_message_by_channel_id.get(channel_id)
+            latest = state._last_message_obj_by_channel_id.get(channel_id)
+            cancel = None
+            if channel_name in state._auto_suspended:
+                cancel = "stopped by !stop"
+            elif not is_social_mode(channel_name) or not is_auto_mode(channel_name):
+                cancel = "auto mode is off"
+            elif last is None or latest is None:
+                cancel = "no recent message recorded"
+            elif last[2]:
+                cancel = "the last message is mine"
+            elif re.sub(r"^(<@!?\d+>\s*)+", "", (latest.content or "").strip()).startswith("!"):
+                cancel = "the last message is a command"
+            if cancel:
+                state._auto_pending.pop(channel_name, None)
+                print(f"🎲 [{channel_name}] Auto mode re-roll cancelled — {cancel}")
+                continue
+            if channel_name in state.ON_MESSAGE_IN_FLIGHT:
+                continue  # a message is being handled right now; look again next tick
+            if random.random() >= state.AUTO_REROLL_CHANCE:
+                outcome = "roll failed"
+            elif state._is_other_typing(channel_id, now):
+                outcome = "someone is typing"
+            else:
+                state._auto_pending.pop(channel_name, None)
+                print(f"🎲 [{channel_name}] Auto mode re-roll won — answering {latest.author.display_name}")
+                _task = asyncio.create_task(_auto_dispatch(channel_name, latest))
+                _auto_dispatch_tasks.add(_task)
+                _task.add_done_callback(_auto_dispatch_tasks.discard)
+                continue
+            pending["next_at"] = now + auto_reroll_delay(channel_name)
+            print(f"🎲 [{channel_name}] Auto mode re-roll: {outcome} — trying again in "
+                  f"{pending['next_at'] - now:.0f}s")
+    except Exception as e:
+        print(f"⚠️ auto_mode_tick failed: {e}")
 
 
 @tasks.loop(minutes=1)
@@ -1200,13 +1341,9 @@ async def bot_cooldown_tick_task():
             else:
                 state._bot_cooldown_by_channel[ch] = v - 2
 
-        # Decay bot-to-bot counters by 1/min so a paused chain doesn't
-        # inherit a stale high count when it resumes.
-        for ch in list(state._bot_to_bot_counter_by_channel.keys()):
-            v = state._bot_to_bot_counter_by_channel[ch]
-            if v <= 1:
-                del state._bot_to_bot_counter_by_channel[ch]
-            else:
-                state._bot_to_bot_counter_by_channel[ch] = v - 1
+        # The bot-to-bot chain counter is deliberately NOT decayed here: a
+        # steady back-and-forth cancelled a per-minute decay and kept the
+        # backoff from ever building. It resets on a human message or after
+        # BOT_CHAIN_IDLE_RESET_SECONDS of silence (state.bot_chain_count).
     except Exception as e:
         print(f"⚠️ bot_cooldown_tick failed: {e}")

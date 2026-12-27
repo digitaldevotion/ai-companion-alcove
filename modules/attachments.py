@@ -43,6 +43,69 @@ async def url_to_data_uri(url, timeout=30):
         return None
 
 
+async def video_to_data_uri(url, content_type="video/mp4", timeout=120):
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as session:
+            async with session.get(url, headers=HTTP_PIN) as resp:
+                if resp.status != 200:
+                    return None
+                mime = (content_type or resp.headers.get("Content-Type") or "video/mp4")
+                mime = mime.split(";", 1)[0].strip().lower()
+                if not mime.startswith("video/"):
+                    mime = "video/mp4"
+                raw = await resp.read()
+                return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+    except Exception as e:
+        print(f"⚠️ video_to_data_uri failed for {url}: {e}")
+        return None
+
+
+async def resolve_reference_media(client, pointer, media_type):
+    """Refetch a channel's reference-media pointer and rebuild its payloads.
+
+    pointer: (channel_id, message_id) of the channel's last media-bearing
+    message, as stored in state._reference_*_msg_by_channel by main.py.
+    media_type: "image" -> fresh base64 data URIs (one per image attachment,
+    re-downloaded); "video" -> each video attachment's fresh signed CDN URL
+    (Discord re-signs attachment URLs on every fetch).
+
+    Deliberately soft-failing: Discord signs attachment CDN URLs with a
+    preset expiry, and messages can be deleted or lose bot permissions
+    between turns — so on ANY failure this logs one console warning and
+    returns [] (generation then proceeds without references). Never raises.
+    """
+    if not pointer:
+        return []
+    channel_id, message_id = pointer
+    if client is None:
+        print(f"⚠️ reference media: no Discord client available to refetch "
+              f"message {message_id} (channel {channel_id}) — skipping reference attach")
+        return []
+    try:
+        channel = await client.fetch_channel(channel_id)
+        msg = await channel.fetch_message(message_id)
+    except Exception as e:
+        print(f"⚠️ reference media: could not refetch message {message_id} in "
+              f"channel {channel_id} ({type(e).__name__}: {e}) — skipping reference attach")
+        return []
+    out = []
+    for a in getattr(msg, "attachments", None) or []:
+        ct = (a.content_type or "").lower()
+        if media_type == "image" and ct.startswith("image/"):
+            uri = await url_to_data_uri(a.url)
+            if uri:
+                out.append(uri)
+            else:
+                print(f"⚠️ reference media: download failed for image "
+                      f"attachment {a.filename} — skipping it")
+        elif media_type == "video" and ct.startswith("video/"):
+            out.append(a.url)
+    if not out:
+        print(f"⚠️ reference media: refetched message {message_id} has no "
+              f"{media_type} attachments (anymore) — skipping reference attach")
+    return out
+
+
 async def build_tool_result_content(tool_user_text, attached_image_urls, log_tag="tool"):
     """Build the content for a user-role message carrying tool results.
 
@@ -222,8 +285,30 @@ async def build_multimodal_user_content(att_result, combined_content, author_nam
         )
         image_data_uris = [u for u in _fetched if isinstance(u, str)]
 
+    # Videos: embed inline (base64 video_url) so a video-capable text model can
+    # actually watch them, within a per-turn byte budget. Anything over budget
+    # or that fails to download is skipped for chat only — it still works as a
+    # generation reference, since <createvideo use="reference"> refetches the
+    # message via its own pointer rather than reading these blocks.
+    video_blocks = []
+    video_notes = []
     if att_result.video_attachments:
         video_urls = [a.url for a in att_result.video_attachments]
+        _budget = int(getattr(config, "CHAT_VIDEO_MAX_BYTES", 25 * 1024 * 1024))
+        for a in att_result.video_attachments:
+            _size = getattr(a, "size", None) or 0
+            if _size > _budget:
+                print(f"🎞️ Video {a.filename} ({_size} bytes) exceeds remaining chat video "
+                      f"budget ({_budget} bytes) — not embedding in chat")
+                video_notes.append(f"{a.filename} ({_size / (1024 * 1024):.1f} MB)")
+                continue
+            _uri = await video_to_data_uri(a.url, a.content_type)
+            if _uri:
+                video_blocks.append({"type": "video_url", "video_url": {"url": _uri}})
+                _budget -= _size
+                print(f"🎞️ Video attachment: {a.filename} ({_size} bytes) embedded in chat")
+            else:
+                video_notes.append(f"{a.filename} (download failed)")
 
     audio_blocks = []
     if att_result.audio_attachments:
@@ -248,14 +333,17 @@ async def build_multimodal_user_content(att_result, combined_content, author_nam
     if _has_images:
         text += '\n[Reference image attached — use <createimage use="reference"> to generate an image incorporating it. The image(s) are already embedded in this message as visual content; do NOT use the <readimage> tool to access them.]'
     if _has_videos:
-        text += '\n[Reference video attached — use <createvideo use="reference"> to generate a video incorporating it. The video URL(s) are noted below for the video generation tool; do NOT use the <readimage> tool to access them.]'
+        text += '\n[Reference video attached — use <createvideo use="reference"> to generate a video incorporating it.'
+        if video_blocks:
+            text += ' The video(s) are already embedded in this message as visual content'
+            text += '; do NOT use the <readimage> tool to access them.]'
+        else:
+            text += ' You cannot view the video itself; do NOT use the <readimage> tool to access it.]'
+        if video_notes:
+            text += ("\n[Not shown to you (too large or unavailable for inline viewing): "
+                     + ", ".join(video_notes) + "]")
     user_content.append({"type": "text", "text": text})
-    if _has_videos:
-        for vurl in video_urls:
-            user_content.append({
-                "type": "text",
-                "text": f"[Reference video URL: {vurl}]"
-            })
+    user_content.extend(video_blocks)
     if att_result.image_attachments:
         for data_uri in image_data_uris:
             user_content.append({

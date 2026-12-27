@@ -35,6 +35,7 @@ Please review these anchored memories in light of everything that has happened s
 * <manageAnchor action="add"> for small but important new details that shouldn't be lost — things that are too specific for the journal but worth anchoring long-term.
 
 # Review Guidance
+    * Never anchor anything that came from a dream, an idle-time narrative, or any turn following an [Alcove Notice: Dream…] / [Alcove Notice: Idle time…] marker — that content was imagined, not real or shared.
     * Be selective. Do not add memory anchors that duplicate content already convered by knowledge and memories within context. 
     * Do not grow memories larger than 256 characters. Do not churn memories that are still accurate and relevant. 
     * Do not duplicate content already captured by another anchor. If nothing needs changing, say so and emit no directives. YOU CAN ALSO USE THE UPDATE ACTION TO UPDATE THE EXISTING MEMORY. 

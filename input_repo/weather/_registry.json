@@ -1,9 +1,10 @@
 {
   "name":"skyweather",
   "description": "Weather awareness for your companion",
-  "note": "Location determined by IP address or you can set location below (e.g. 'Asheville, NC', 'Zurich' , 'Northampton, united kingdom', '94110', etc.",
+  "note": "Location determined by IP address or you can set location below (e.g. 'Asheville, NC', 'Zurich' , 'Northampton, united kingdom', '94110', etc. Set units to 'imperial' (F, mph, inches; default) or 'metric' (C, km/h, mm). Restart the agent after changing units.",
   "max_recent_entries": 1,
   "keep_in_session_history": false,
   "interval_seconds": 1800,
-  "location": ""
+  "location": "",
+  "units": "imperial"
 }

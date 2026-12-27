@@ -43,20 +43,25 @@ from .commands import handle_command
 from .companions import ensure_all_companion_structures
 from .llm_prompt_builder import (
     build_llm_main_prompt, build_trimmed_history_for_payload,
-    compose_full_messages,
+    compose_full_messages, apply_reminder_to_user_turn,
     retrim_history_for_tool_round,
     SystemBlockOversizedError,
     CurrentTurnTooLargeError, check_current_turn_fits,
     PayloadCannotFitError, _context_overflow_user_message,
 )
-from .utils import safe_send, safe_send_chunked, strip_leading_bot_mention, build_channel_key, local_now, build_voice_mode_tag
+from .utils import safe_send, safe_send_chunked, strip_leading_bot_mention, build_channel_key, local_now, build_voice_mode_tag, resolve_mentions, build_context_text, ReplyRef, reply_kwargs, PausableTyping
 from .database import (
     save_message, get_message_count,
     get_channel_setting, set_channel_setting, clear_channel_setting,
     list_channel_settings_by_prefix,
     get_db, get_channel_companion, touch_channel,
+    get_recent_messages, get_max_message_id, delete_recent_context_row,
 )
-from .context import resolve_channel_context, check_gating
+from .context import (
+    resolve_channel_context, check_gating,
+    forget_bot_message_if_other_author, track_bot_message, collect_continuations,
+    wait_for_others_to_stop_typing, arm_auto_reroll, bot_reply_wait,
+)
 from .attachments import build_input_stream_content, resolve_attachment_source, process_attachments, build_combined_content, build_multimodal_user_content, url_to_data_uri
 from .search import inject_search_context
 from .prompt_sections import begin, end, item
@@ -111,7 +116,7 @@ if not discord.opus.is_loaded():
 # --- MUTABLE GLOBALS (moved to state.py) ---
 # MEMORY_ENABLED, LIVE_JOURNAL_PROMPT, DYNAMIC_CONTEXT_FILE_LOCATIONS,
 # SEARCH_REFERENCES_MODE, SEARCH_REFERENCES_CHUNK_SIZE,
-# IDLE_NOTE_TRIGGER_*, LIVEVOICE_*, _reference_images_by_channel,
+# IDLE_NOTE_TRIGGER_*, LIVEVOICE_*, _reference_image_msg_by_channel,
 # _bot_cooldown_by_channel, SOCIAL_MODE_COOLDOWN_MAX — all live in state.py now.
 
 # ============================================
@@ -170,8 +175,12 @@ CONTEXT_LIMIT_REFRESH_TTL_SECONDS = 7 * 24 * 3600  # re-lookup after 7 days
 # These will eventually be promoted to config.py once finalized.
 # ============================================
 
-MIN_BOT_RESPONSE_SECONDS = 300
-MAX_BOT_RESPONSE_SECONDS = 600
+# Bot-to-bot reply delays (15-30s, +15-30s per further exchange) and the
+# exchange cap live in state.py: BOT_REPLY_DELAY_MIN/MAX/CAP,
+# BOT_TO_BOT_MAX_EXCHANGES, BOT_CHAIN_IDLE_RESET_SECONDS.
+
+# Social mode typing wait (SOCIAL_TYPING_*) lives in state.py; see
+# context.wait_for_others_to_stop_typing.
 
 GROUPCHAT_TURN_DELAY_MIN = 1
 GROUPCHAT_TURN_DELAY_MAX = 4
@@ -193,6 +202,15 @@ INTERJECTED_REPLIES_ODDS = 5
 # 1-in-SOCIAL_MODE_MENTION_ODDS chance per reply (uses round(ODDS/2) as
 # the target).
 SOCIAL_MODE_MENTION_ODDS = 4
+
+# Social-mode auto-reply: when the bot is the lone counterpart of a human
+# sender — no other account (human, bot or webhook) has posted in the channel
+# within the last N minutes and the message isn't aimed at anyone else — it
+# answers without needing an @mention or direct reply. Any third-party
+# message restarts the quiet period, after which only the usual rules
+# (mention / reply / interjection) apply. 0 or None disables.
+SOCIAL_AUTO_REPLY_QUIET_MINUTES = 30
+state.SOCIAL_AUTO_REPLY_QUIET_MINUTES = SOCIAL_AUTO_REPLY_QUIET_MINUTES or 0
 
 # ============================================
 # RANDOM THOUGHTS (experimental)
@@ -467,6 +485,10 @@ async def on_ready():
     if not idle.heartbeat_task.is_running():
         idle.heartbeat_task.start()
 
+    state.auto_dispatch = on_message
+    if not idle.auto_mode_tick_task.is_running():
+        idle.auto_mode_tick_task.start()
+
     if not idle.bot_cooldown_tick_task.is_running():
         idle.bot_cooldown_tick_task.start()
         print("🤖 Bot cooldown tick task started (every 1 min)")
@@ -478,6 +500,11 @@ async def on_ready():
     if not input_streams.urgent_input_tick_task.is_running():
         input_streams.urgent_input_tick_task.start()
         print(f"🚨 Urgent input tick task started (every {input_streams.URGENT_SCAN_SECONDS}s)")
+
+    if not (config.AUTHORIZED_HUMAN_DISCORD_USERNAME or "").strip():
+        print("⚠️ AUTHORIZED_HUMAN_DISCORD_USERNAME is blank: the bot replies to everyone in "
+              "non-social channels and anyone can run ! commands. Set it in config.py to "
+              "restrict those channels to one user.")
 
     print()
     print("=" * 52)
@@ -509,18 +536,20 @@ async def on_resumed():
 async def on_typing(channel, user, when):
     if user == client.user:
         return
-    if channel.id not in state._active_typers:
-        state._active_typers[channel.id] = {}
-    state._active_typers[channel.id][user.id] = when.timestamp()
+    state.note_typing(channel.id, user.id, when.timestamp(), user.bot)
 
 @client.event
 async def on_message(message):
     print(f"[{datetime.now():%H:%M:%S.%f}]")
+    # Who spoke last in each channel (our own messages included) — the auto-mode
+    # re-roll only fires while the last speaker is not us.
+    state._last_message_by_channel_id[message.channel.id] = (
+        message.id, message.author.id, message.author == client.user)
+    state._last_message_obj_by_channel_id[message.channel.id] = message
     if message.author == client.user:
         return
 
-    if message.channel.id in state._active_typers:
-        state._active_typers[message.channel.id].pop(message.author.id, None)
+    state.clear_typing(message.channel.id, message.author.id)
 
     # Activity heartbeat: mark this channel as alive so the daily orphan
     # prune can tell "quiet" from "deleted". Deliberately placed before
@@ -538,6 +567,9 @@ async def on_message(message):
     ctx = await resolve_channel_context(message, config.AUTHORIZED_HUMAN_DISCORD_USERNAME, state.MEMORY_ENABLED, state.SEARCH_REFERENCES_MODE)
     if ctx is None:
         return
+
+    # A message from anyone else ends any multi-part bot message in progress.
+    forget_bot_message_if_other_author(ctx.channel_name, message.author.id)
 
     # Detect whether this message arrived in the active live-voice session's
     # text channel. When true, the reply is delivered as a voice reply (TTS
@@ -562,22 +594,76 @@ async def on_message(message):
 
       gate = await check_gating(message, ctx, client, config.AUTHORIZED_HUMAN_DISCORD_USERNAME,
                                 interjected_replies=INTERJECTED_REPLIES,
-                                interjected_replies_odds=INTERJECTED_REPLIES_ODDS)
+                                interjected_replies_odds=INTERJECTED_REPLIES_ODDS,
+                                auto_reply_quiet_minutes=SOCIAL_AUTO_REPLY_QUIET_MINUTES)
+
+      # Multi-part bot messages: Discord splits a >2000-char reply into several
+      # messages, which would otherwise each trigger their own reply (via the
+      # interjection roll or a stray reference). Parts after the first are
+      # folded into the first part's turn (if it is being answered) or saved as
+      # plain context (if it was only overheard) — never answered on their own.
+      if ctx.social_mode and (message.author.bot or message.webhook_id is not None):
+          _cont = track_bot_message(message, ctx.channel_name, gate)
+          if _cont is not None:
+              print(f"🧩 [{ctx.channel_name}] Message from {message.author.display_name} is a "
+                    f"continuation of a multi-part message — "
+                    f"{'merging into the pending reply' if _cont == 'absorbed' else 'saved as context'}")
+              if _cont == "context":
+                  try:
+                      _ctx_text = build_context_text(message, client)
+                      if _ctx_text:
+                          save_message(ctx.db, ctx.channel_name, "user",
+                                       _ctx_text, message.author.display_name)
+                  except Exception as _e:
+                      print(f"⚠️ Failed to save continuation part for context: {_e}")
+                  # Auto mode: the re-roll answers the channel's latest message,
+                  # so a split message must keep one scheduled.
+                  arm_auto_reroll(ctx, message)
+              return
+
       if not gate.allowed:
           if gate.save_context:
               try:
-                  _now = local_now()
-                  _ctx_ts = f"{_now.strftime('%I:%M %p').lstrip('0')} {_now.strftime('%A')} {_now.strftime('%B %d, %Y')}"
-                  save_message(ctx.db, ctx.channel_name, "user",
-                               f"{_ctx_ts}:{message.author.display_name}: {message.content.strip()}",
-                               message.author.display_name)
+                  # Plain content only: the loader renders the speaker label
+                  # and (after quiet gaps) the time from the row's own name /
+                  # timestamp columns, so baking them in doubled both.
+                  # Mentions are resolved to names and attachments/embeds
+                  # tagged; messages with nothing meaningful are not saved.
+                  _ctx_text = build_context_text(message, client)
+                  if _ctx_text:
+                      save_message(ctx.db, ctx.channel_name, "user",
+                                   _ctx_text,
+                                   message.author.display_name)
               except Exception as _e:
                   print(f"⚠️ Failed to save dropped message for context: {_e}")
+              # Auto mode: a message (human or bot) we didn't answer is re-rolled later.
+              if not cmd.startswith("!"):
+                  arm_auto_reroll(ctx, message)
           return
+
+      # This message is being answered (or at least processed) now: any re-roll
+      # scheduled for an older bot message is moot, and must not fire a second
+      # reply while this turn is still waiting or composing. If this turn is
+      # dropped later it schedules a new one.
+      state._auto_pending.pop(ctx.channel_name, None)
+
+      # Auto-mode re-roll: this message was saved as plain context when it was
+      # first passed over. The normal path saves it again (marked, in its
+      # proper place), so remove the earlier copy.
+      if message.id in state._auto_forced and not cmd.startswith("!"):
+          try:
+              delete_recent_context_row(ctx.db, ctx.channel_name, message.author.display_name,
+                                        build_context_text(message, client))
+          except Exception as _e:
+              print(f"⚠️ Failed to remove earlier context copy before auto re-roll: {_e}")
 
       if ctx.social_mode:
           print(f"social_mode: {ctx.channel_name}, current exchanges: "
-                f"{state._bot_cooldown_by_channel[ctx.channel_name]}/{state.SOCIAL_MODE_COOLDOWN_MAX}")
+                f"{state._bot_cooldown_by_channel[ctx.channel_name]}/{state.SOCIAL_MODE_COOLDOWN_MAX}"
+                + (" (auto-reply: lone counterpart)" if gate.auto_reply else "")
+                + (" (auto mode)" if ctx.auto_mode and message.author.bot else "")
+                + (" (re-roll)" if message.id in state._auto_forced else "")
+                + (" (interjection)" if gate.interjected and not ctx.auto_mode else ""))
 
       try:
           dynamic_rows = list_channel_settings_by_prefix(ctx.db, ctx.channel_name, "dynamic_file_")
@@ -622,6 +708,7 @@ async def on_message(message):
               return
 
       pending_saves = []
+      _cont_parts = []
       _tts_text = None
       _tts_voice_id = None
       llm_result = None
@@ -634,22 +721,87 @@ async def on_message(message):
       # messages and pure !commands returned earlier and never stamp.
       _prior_hwm = _arrival_hwm_by_channel.get(ctx.channel_name)
       _my_arrival_seq = (_prior_hwm[0] if _prior_hwm is not None else 0) + 1
-      _arrival_hwm_by_channel[ctx.channel_name] = (_my_arrival_seq, time.time())
+      _my_arrival_time = time.time()
+      _arrival_hwm_by_channel[ctx.channel_name] = (_my_arrival_seq, _my_arrival_time)
 
       try:
         _is_voice_msg = getattr(message.flags, 'is_voice_message', False)
 
         if message.author.bot:
-            # Exponential backoff for bot-to-bot exchanges in social mode:
-            # delay grows 5s → 10s → 20s → 40s → 80s based on the current
-            # bot-to-bot counter, so unattended loops wind down naturally
-            # before hitting the hard stop (BOT_TO_BOT_MAX_EXCHANGES).
-            # Outside social mode the counter stays 0, so the floor is 5s.
-            _btb = state._bot_to_bot_counter_by_channel[ctx.channel_name]
-            _base_delay = min(5 * (2 ** _btb), 80)
-            await asyncio.sleep(random.uniform(_base_delay, _base_delay * 1.3))
+            # Bot-to-bot backoff (any channel): the first reply of a chain
+            # waits 15-30s and every further exchange adds another 15-30s
+            # (state.bot_reply_delay), so unattended loops slow down on their
+            # own well before the hard stop (BOT_TO_BOT_MAX_EXCHANGES). The
+            # chain count does not decay minute by minute (see state.py).
+            # In auto mode the wait is capped at the channel's auto-mode delay
+            # (context.bot_reply_wait); a re-roll skips it: that delay was the wait.
+            if message.id not in state._auto_forced:
+                _btb = state.bot_chain_count(ctx.channel_name)
+                _bot_delay = bot_reply_wait(ctx, _btb)
+                print(f"🐢 [{ctx.channel_name}] Exchange #{_btb + 1}: waiting "
+                      f"{_bot_delay:.0f}s before answering {message.author.display_name}")
+                await asyncio.sleep(_bot_delay)
         elif not _is_voice_msg and not _is_live_channel and config.MAX_RESPONSE_SECONDS > 0 and config.MAX_RESPONSE_SECONDS >= config.MIN_RESPONSE_SECONDS:
             await asyncio.sleep(random.uniform(config.MIN_RESPONSE_SECONDS, config.MAX_RESPONSE_SECONDS))
+
+        # Social mode: don't talk over a human who is typing. Runs after the
+        # delay (which is when a person is most likely to start typing) and
+        # before any inference. Explicit commands and voice are exempt.
+        _typing_timed_out = False
+        if ctx.social_mode and not _regen_mode and not _is_live_channel and not _is_voice_msg:
+            _typing_timed_out = not await wait_for_others_to_stop_typing(
+                message.channel.id, ctx.channel_name)
+
+        if message.author.bot:
+            # Collect any further parts of this (multi-part) message that
+            # arrived during the delay, waiting briefly if one is still
+            # landing, then close the queue so later stragglers become context.
+            if ctx.social_mode:
+                _cont_parts = await collect_continuations(message.id)
+                if _cont_parts:
+                    print(f"🧩 [{ctx.channel_name}] Merged {len(_cont_parts)} continuation part(s) "
+                          f"from {message.author.display_name} into one turn")
+
+            # The gate ran BEFORE the delay. Re-check now whether this reply
+            # is still wanted; if not, keep the message as context, hand back
+            # the arrival high-water mark (same as the other abort paths), and
+            # stay quiet.
+            if not _regen_mode:
+                _stale_reason = None
+                _hwm_cur = _arrival_hwm_by_channel.get(ctx.channel_name)
+                if ctx.social_mode and ctx.channel_name in state._auto_suspended:
+                    _stale_reason = "stopped by !stop"
+                elif ctx.social_mode and state._last_human_msg_ts_by_channel.get(ctx.channel_name, 0) > _my_arrival_time:
+                    _stale_reason = "a human spoke during the delay"
+                elif (state.bot_chain_count(ctx.channel_name) >= state.BOT_TO_BOT_MAX_EXCHANGES
+                        and not ctx.auto_mode):
+                    _stale_reason = "bot-to-bot chain cap reached during the delay"
+                elif _typing_timed_out:
+                    _stale_reason = "a human was still typing"
+                elif ctx.social_mode and _hwm_cur is not None and _hwm_cur[0] != _my_arrival_seq:
+                    # A newer message arrived while we waited; its handler
+                    # sees this one in history, so it will do the answering.
+                    _stale_reason = "superseded by a newer message"
+                if _stale_reason:
+                    print(f"⏭️ [{ctx.channel_name}] Message from {message.author.display_name} "
+                          f"dropped — {_stale_reason}")
+                    try:
+                        _ctx_text = "\n".join(t for t in (
+                            [build_context_text(message, client)]
+                            + [build_context_text(p, client) for p in _cont_parts]) if t)
+                        if _ctx_text:
+                            save_message(ctx.db, ctx.channel_name, "user",
+                                         _ctx_text, message.author.display_name)
+                    except Exception as _e:
+                        print(f"⚠️ Failed to save stale message for context: {_e}")
+                    arm_auto_reroll(ctx, message)
+                    _hwm_now = _arrival_hwm_by_channel.get(ctx.channel_name)
+                    if _hwm_now is not None and _hwm_now[0] == _my_arrival_seq:
+                        if _prior_hwm is not None:
+                            _arrival_hwm_by_channel[ctx.channel_name] = _prior_hwm
+                        else:
+                            _arrival_hwm_by_channel.pop(ctx.channel_name, None)
+                    return
 
         has_image_or_voice = _is_voice_msg or any(
             a.content_type and (a.content_type.startswith("image/") or a.content_type.startswith("audio/"))
@@ -704,6 +856,14 @@ async def on_message(message):
             attachment_source, message, carried_prior=_carried_prior)
         if att_result.should_return:
             return
+        if ctx.social_mode and not _regen_mode:
+            # Show the model names instead of raw <@id> tokens (the leading
+            # mention of this bot was already stripped above).
+            content = resolve_mentions(content, message, client)
+        if _cont_parts:
+            # Re-join the parts of a split message into the single turn it was.
+            content = "\n".join(t for t in (
+                [content] + [build_context_text(p, client) for p in _cont_parts]) if t)
         combined_content = build_combined_content(content, att_result.voice_transcription, att_result.text_attachment_content)
 
         # Voice message with nothing usable (STT failed/empty, no caption or
@@ -799,8 +959,14 @@ async def on_message(message):
         # could misclassify the turn as overheard context (per the
         # _SOCIAL_MODE_INDICATOR rule #5) and decline to respond — see the
         # "@bot how are you today" silent-drop bug.
+        # Interjected turns (random roll let an unaddressed message through)
+        # get `@[interject]` instead, so the model knows it was handed an
+        # optional floor rather than a direct request. Auto-replied turns
+        # (we are the sender's lone counterpart) use `@[you]`.
         if ctx.social_mode and gate.addressed_to_bot and combined_content:
             _marked_content = f"@[you] {combined_content}"
+        elif ctx.social_mode and gate.interjected and combined_content:
+            _marked_content = f"@[interject] {combined_content}"
         else:
             _marked_content = combined_content
 
@@ -834,7 +1000,11 @@ async def on_message(message):
             if not (_regen_mode and not _regen_save_user):
                 if not (_regen_mode and (att_result.image_attachments or att_result.audio_attachments or att_result.video_attachments)):
                     _latest_user_msg_id = save_message(ctx.db, ctx.channel_name, "user", _marked_content, message.author.display_name)
-            if not _regen_mode and not ctx.social_mode:
+            if not _regen_mode and (not ctx.social_mode or gate.auto_reply):
+                # (Social mode skips burst handling because several authors
+                # may each deserve their own reply — except auto-reply turns,
+                # which by definition involve a single human counterpart, so
+                # a rapid burst from them is consolidated into one reply.)
                 # Unconditional post-pause supersede gate — checked no matter
                 # what, typing or not. If any message stamped the arrival
                 # HWM after ours, that message's inference will see this
@@ -878,7 +1048,11 @@ async def on_message(message):
         # to the decision above (no awaits between). This handler's inference
         # reads channel history and therefore subsumes any unprocessed turn(s).
         state.NEEDS_INFERENCE.pop(ctx.channel_name, None)
-        async with message.channel.typing():
+        # Our own "typing…" indicator. Its start time decides which bots yield
+        # to us (state._is_other_typing); the pre-send check switches it off
+        # while we are held back for someone else.
+        _own_typing = PausableTyping(message.channel)
+        async with _own_typing:
 
           # Reuse the block built for the oversized-attachment guard when there
           # was one (same inputs, moments apart); otherwise build it now.
@@ -893,6 +1067,13 @@ async def on_message(message):
           )
           _history_end_idx = len(history)
           full_messages = compose_full_messages(main_block, history)
+          # What the model has seen: the history above stops before our own
+          # saved turn (text path) or runs to the newest row (media path,
+          # where the turn is saved later). Rows past this id that aren't
+          # ours arrived while we were preparing the reply.
+          _trigger_row_id = _latest_user_msg_id
+          _unseen_after_id = (_latest_user_msg_id if _latest_user_msg_id is not None
+                              else get_max_message_id(ctx.db, ctx.channel_name))
 
           # Inject accumulated images (accumulate-until-activation mode) as a
           # separate user message BEFORE the trigger turn, so the model sees
@@ -935,24 +1116,54 @@ async def on_message(message):
                       _input_temp_data, [*_input_keep_images, *_input_temp_images])
               })
 
-          full_messages = await inject_search_context(full_messages, combined_content, ctx, state.SEARCH_REFERENCES_MODE)
+          # !reply has no text of its own ("!reply"), so search on the message
+          # being replied to instead.
+          _search_text = combined_content
+          if _reply_reference is not None:
+              _search_text = build_context_text(_reply_reference, client) or combined_content
+          full_messages = await inject_search_context(full_messages, _search_text, ctx, state.SEARCH_REFERENCES_MODE)
+
+          _user_turn_idx = len(full_messages)
 
           if _regen_mode and not _regen_save_user:
-              pass
+              if _reply_reference is not None:
+                  # !reply: the target message sits in history as an UNMARKED
+                  # (overheard) turn, which the social-mode prompt tells the
+                  # model not to answer. Say explicitly, for this request only
+                  # (never saved), which message to answer and that it counts
+                  # as addressed to us.
+                  _target_name = _reply_reference.author.display_name
+                  _target_text = (build_context_text(_reply_reference, client) or "")[:1500]
+                  full_messages.append({
+                      "role": "user",
+                      "content": (f"({time_str} {day_name} {date_str}){_mode_tag}:system: [The channel owner "
+                                  f"used !reply. Reply directly to this message from {_target_name} and treat "
+                                  f"it as addressed to you (`@[you]`): \"{_target_text}\"]")
+                  })
           else:
               if att_result.image_attachments or att_result.audio_attachments or att_result.video_attachments:
                   user_content, image_data_uris, video_urls, save_text = await build_multimodal_user_content(
                       att_result, _marked_content, message.author.display_name,
                       time_str, day_name, date_str, mode_tag=_mode_tag,
                   )
-                  if image_data_uris:
-                      state._reference_images_by_channel[ctx.channel_name] = image_data_uris
-                  if video_urls:
-                      state._reference_videos_by_channel[ctx.channel_name] = video_urls
+                  # Store only a POINTER to the media-bearing message — not
+                  # the base64 payloads. The <createimage>/<createvideo
+                  # use="reference"> handlers refetch this message on demand
+                  # (fresh signed CDN URLs) via attachments.resolve_reference_media,
+                  # so nothing sizeable stays resident between turns.
+                  # attachment_source is the live message (or the prior media
+                  # message on a regen), so the pointer always targets where
+                  # the media actually lives.
+                  if att_result.image_attachments:
+                      state._reference_image_msg_by_channel[ctx.channel_name] = (
+                          attachment_source.channel.id, attachment_source.id)
+                  if att_result.video_attachments:
+                      state._reference_video_msg_by_channel[ctx.channel_name] = (
+                          attachment_source.channel.id, attachment_source.id)
                   full_messages.append({
                       "role": "user", "content": user_content
                   })
-                  save_message(
+                  _trigger_row_id = save_message(
                       ctx.db, ctx.channel_name, "user",
                       save_text,
                       message.author.display_name
@@ -983,6 +1194,13 @@ async def on_message(message):
                           "content": f"({time_str} {day_name} {date_str}){_mode_tag}:{message.author.display_name}: {_marked_content}"
                       })
 
+          # !reminder: every n turns, prefix the periodic reminder onto the
+          # user turn appended above (payload only — the DB row is saved from
+          # separate text). Regens (!regen/!reply/!execute) neither count nor
+          # inject, and neither does a turn with no user message.
+          if not _regen_mode and len(full_messages) > _user_turn_idx:
+              apply_reminder_to_user_turn(full_messages, _user_turn_idx, ctx.db, ctx.channel_name)
+
           # Pre-flight context enforcement. build_trimmed_history_for_payload
           # sized the history budget BEFORE the current user turn, search
           # context, INPUT_TEMP_DATA, and accumulated images were appended —
@@ -1007,17 +1225,92 @@ async def on_message(message):
           # typing" drops return earlier and intentionally do NOT reset.)
           idle.reset_idle_counters_for_companion(ctx.active_companion, source="user_message")
 
+          # Which message the reply should be a native Discord reply to. !reply
+          # targets the message above the command (so another bot that only
+          # answers direct replies picks it up); social/direct-replies mode
+          # targets the triggering message, except auto-replied 1:1 turns.
+          # A one-shot ReplyRef is shared by every send path (text flushed
+          # ahead of a directive, tool-round text, the final text) so the
+          # FIRST text actually posted carries it — not just the last send.
+          if _reply_reference is not None:
+              _ref_target = _reply_reference
+          elif (config.DIRECT_REPLIES_ONLY or ctx.social_mode) and not gate.auto_reply:
+              _ref_target = message
+          else:
+              _ref_target = None
+          _reply_ref = ReplyRef(_ref_target)
+
+          # Social mode: one more typing check after the model has answered,
+          # right before anything is sent (someone may have started typing,
+          # or posted, while we were generating). See llm_loop.run_llm_loop.
+          _presend_check = None
+          if ctx.social_mode and not _regen_mode and not _is_live_channel and not att_result.is_voice_message:
+              async def _presend_check(can_regen):
+                  if message.author.bot:
+                      await asyncio.sleep(random.uniform(state.BOT_PRESEND_JITTER_MIN,
+                                                         state.BOT_PRESEND_JITTER_MAX))
+                  _quiet = await wait_for_others_to_stop_typing(
+                      message.channel.id, ctx.channel_name, typing_ctl=_own_typing)
+                  _new_rows = get_recent_messages(
+                      ctx.db, ctx.channel_name, after_id=_unseen_after_id,
+                      exclude_ids=(_trigger_row_id,))
+                  if message.author.bot:
+                      # A reply to a bot is optional: step aside rather than
+                      # talk over anyone or answer a conversation that moved on.
+                      if ctx.channel_name in state._auto_suspended:
+                          return ("drop", "stopped by !stop", None)
+                      if not _quiet:
+                          return ("drop", "someone was still typing", None)
+                      if state._last_human_msg_ts_by_channel.get(ctx.channel_name, 0) > _my_arrival_time:
+                          return ("drop", "a human spoke while I was composing", None)
+                      if (state.bot_chain_count(ctx.channel_name) >= state.BOT_TO_BOT_MAX_EXCHANGES
+                              and not ctx.auto_mode):
+                          return ("drop", "bot-to-bot chain cap reached", None)
+                      if _new_rows:
+                          return ("drop", "new messages arrived while I was composing", None)
+                      return ("send", "", None)
+                  # A human is waiting: always answer, but write the reply
+                  # again (once) if the conversation moved while we composed it.
+                  if _new_rows and can_regen:
+                      _now = local_now()
+                      _digest = "\n".join(r["content"] for r in _new_rows)[:3000]
+                      return ("regen", "", {
+                          "role": "user",
+                          "content": (f"({_now.strftime('%I:%M %p').lstrip('0')} {_now.strftime('%A')} "
+                                      f"{_now.strftime('%B %d, %Y')}):system: [New messages arrived in the "
+                                      f"channel while you were preparing your reply. Take them into account "
+                                      f"and write your reply again, still answering the turn that triggered "
+                                      f"this one. Do not mention this note.\n{_digest}]")
+                      })
+                  return ("send", "", None)
+
           llm_result = await run_llm_loop(
               full_messages, ctx, message, (att_result.is_voice_message or _is_live_channel),
-              state._reference_images_by_channel, _consecutive_reacts_by_channel, client,
+              state._reference_image_msg_by_channel, _consecutive_reacts_by_channel, client,
               history_end_idx=_history_end_idx,
-              reference_videos_by_channel=state._reference_videos_by_channel,
+              reference_video_msgs_by_channel=state._reference_video_msg_by_channel,
+              reply_ref=_reply_ref,
+              presend_check=_presend_check,
           )
 
-          if ctx.social_mode:
-              state._bot_cooldown_by_channel[ctx.channel_name] += 1
-              if message.author.bot:
-                  state._bot_to_bot_counter_by_channel[ctx.channel_name] += 1
+          if llm_result.dropped_reason:
+              print(f"⏭️ [{ctx.channel_name}] Reply to {message.author.display_name} dropped before "
+                    f"sending — {llm_result.dropped_reason} (message kept as context)")
+              arm_auto_reroll(ctx, message)
+              _hwm_now = _arrival_hwm_by_channel.get(ctx.channel_name)
+              if _hwm_now is not None and _hwm_now[0] == _my_arrival_seq:
+                  if _prior_hwm is not None:
+                      _arrival_hwm_by_channel[ctx.channel_name] = _prior_hwm
+                  else:
+                      _arrival_hwm_by_channel.pop(ctx.channel_name, None)
+              return
+
+          # The cooldown and bot-to-bot counters only meter bot-triggered
+          # replies; human conversation never counts against them.
+          if message.author.bot:
+              state.bot_chain_bump(ctx.channel_name)
+              if ctx.social_mode:
+                  state._bot_cooldown_by_channel[ctx.channel_name] += 1
 
           pending_saves = llm_result.pending_saves
 
@@ -1034,19 +1327,14 @@ async def on_message(message):
           # backstopped by BOT_TO_BOT_MAX_EXCHANGES.
           if (ctx.social_mode
                   and not _regen_mode
+                  and not gate.auto_reply
                   and not _is_live_channel
                   and llm_result.display_text
                   and random.randint(1, SOCIAL_MODE_MENTION_ODDS) == round(SOCIAL_MODE_MENTION_ODDS / 2)):
               llm_result.display_text = f"<@{message.author.id}> " + llm_result.display_text
 
-          _reply_kwargs = {}
-          if _reply_reference is not None:
-              # !reply: post the response as a Discord reply to the message
-              # above the command (so other bots get triggered if it's theirs).
-              _reply_kwargs["reference"] = _reply_reference
-          elif config.DIRECT_REPLIES_ONLY or ctx.social_mode:
-              _reply_kwargs["reference"] = message
-          await safe_send_chunked(message.channel, llm_result.display_text, **_reply_kwargs)
+          # Uses the reference only if no earlier send already consumed it.
+          await safe_send_chunked(message.channel, llm_result.display_text, **reply_kwargs(_reply_ref))
 
           _tts_text = llm_result.tts_text
           _tts_voice_id = llm_result.tts_voice_id
@@ -1169,6 +1457,7 @@ async def on_message(message):
       else:
           await handle_tts(_tts_text, _tts_voice_id, message, tts_model=ctx.current_tts_model)
     finally:
+      state._continuations_by_root.pop(message.id, None)
       state.ON_MESSAGE_IN_FLIGHT.discard(ctx.channel_name)
 
 # ============================================

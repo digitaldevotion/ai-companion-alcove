@@ -14,7 +14,8 @@ from . import state
 import config
 from .companions import load_file_content, get_locations_for_companion
 from .llm_query import lightweight_model_query
-from .prompt_sections import wrap_search_context
+from .prompt_sections import begin, wrap_search_context
+from .input_streams import CONTEXT_OUT_HEADER
 from .utils import estimate_tokens, msg_tokens, tokens_to_bytes
 
 
@@ -49,65 +50,162 @@ def _switch_init_task_done(task):
         task.exception()
 
 
-async def extract_search_keywords(prompt):
-    query = (f'''
-        # Keyword Extraction
-        - Extract high-value, high-cardinality search keywords from the text below.
-        - Include ONLY: proper nouns, specific entities, named places, key subjects, distinctive terms.
-        - Exclude: common stop words, greetings, filler, pronouns, generic verbs.
-        - Output: space-separated keywords only, no quotes, no explanation, no formatting.
-        - Use singular / base forms (e.g. "parrot" not "parrots"). Keep words in the language and script of the text (do not translate).
-        - Examples: "Paris Observatory mountains telescope nebula" not "the and you we about"
-        - If no high-value keywords exist, reply: NONE
+# How many of the most recent conversation messages (user and assistant, in
+# either order) the extractor sees as read-only context, and how much of each
+# it gets. The latest message is clipped separately — a large pasted file must
+# not be shipped whole to the lightweight model just to pick search terms.
+_QUERY_CONTEXT_TURNS = 6
+_QUERY_CONTEXT_CHARS = 500
+_QUERY_LATEST_CHARS = 4000
+_MAX_SEMANTIC_QUERY_CHARS = 300
 
-        ## Text:
+# Injected / bookkeeping user-turn prefixes that are not conversation.
+_NON_CONVERSATION_PREFIXES = (
+    begin("TOOL RESPONSES"),
+    begin("SEARCH CONTEXT"),
+    CONTEXT_OUT_HEADER,
+    "system: ",
+)
+
+
+def _message_text(msg):
+    c = msg.get("content")
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return "\n".join(b.get("text", "") for b in c
+                         if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def _clip(text, limit):
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + " …"
+
+
+def recent_conversation_for_query(messages, turns=_QUERY_CONTEXT_TURNS):
+    """Last `turns` real conversation messages from an assembled payload as
+    ["Speaker: text", ...] (oldest first, each clipped). Skips the system
+    block, platform notices, tool results, input-stream data and earlier
+    search blocks — none of it is conversation the user could be referring to.
+    """
+    picked = []
+    for m in reversed(messages[1:]):
+        if len(picked) >= turns:
+            break
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        text = _message_text(m).strip()
+        if not text or text.startswith(_NON_CONVERSATION_PREFIXES):
+            continue
+        if text.startswith("[Platform notice"):
+            continue
+        label = "Companion" if role == "assistant" else "User"
+        picked.append(f"{label}: {_clip(text, _QUERY_CONTEXT_CHARS)}")
+    picked.reverse()
+    return picked
+
+
+def parse_search_query_reply(result):
+    """Parse the extractor's reply into (keywords, query).
+
+    Returns ("NONE", None) when it says nothing needs a lookup, (None, None)
+    when the reply is unusable (error / empty / unparseable), else
+    (keywords_or_None, query_or_None) with at least one of the two set.
+    """
+    if not isinstance(result, str) or not result.strip() or result.startswith("*Error"):
+        return None, None
+    text = result.strip()
+    if text.upper() == "NONE":
+        return "NONE", None
+
+    keywords = None
+    query = None
+    for line in text.splitlines():
+        line = line.strip().strip("`").strip()
+        up = line.upper()
+        if up.startswith("KEYWORDS:"):
+            keywords = line.split(":", 1)[1].strip()
+        elif up.startswith("QUERY:"):
+            query = line.split(":", 1)[1].strip()
+    if keywords is None and query is None:
+        return None, None
+    if keywords and keywords.upper() == "NONE":
+        keywords = None
+    if query and query.upper() == "NONE":
+        query = None
+
+    if keywords:
+        if '**' in keywords or '##' in keywords:
+            keywords = None
+        else:
+            terms = keywords.replace(",", " ").split()
+            truncated = len(terms) > _MAX_KEYWORD_TERMS
+            terms = terms[:_MAX_KEYWORD_TERMS]
+            keywords = " ".join(terms)
+            if len(keywords) > _MAX_KEYWORD_CHARS:
+                cut = keywords[:_MAX_KEYWORD_CHARS]
+                if " " in cut and keywords[_MAX_KEYWORD_CHARS] != " ":
+                    cut = cut.rsplit(" ", 1)[0]
+                keywords = cut
+                truncated = True
+            if truncated:
+                print(f"🔑 extract_search_queries: keywords truncated to "
+                      f"{len(keywords.split())} term(s) / {len(keywords)} chars")
+    if query:
+        query = _clip(query.replace("\n", " "), _MAX_SEMANTIC_QUERY_CHARS)
+    if not keywords and not query:
+        return "NONE", None
+    return keywords or None, query or None
+
+
+async def extract_search_queries(latest, recent_turns=None):
+    """Derive search inputs from the latest message, using recent turns as
+    read-only context to resolve pronouns, names and follow-ups ("tell me
+    more", "what about her?") that mean nothing on their own.
+
+    Returns (keywords, semantic_query):
+      keywords       - short distinctive-term line for the lexical pass
+      semantic_query - one natural-language sentence for the dense (vector)
+                       pass; embedding models match descriptive text far
+                       better than a bag of keywords
+    (None, None) means the call failed or was unusable (caller falls back);
+    ("NONE", None) means nothing in the message needs a lookup.
+    """
+    context_block = ""
+    if recent_turns:
+        context_block = (
+            "## Recent conversation (CONTEXT ONLY — do not extract terms from this "
+            "section; use it only to resolve who/what the latest message refers to):\n"
+            + "\n".join(recent_turns) + "\n\n"
+        )
+    query = (f'''
+        # Search Query Extraction
+        You prepare a lookup against a private archive of memories, journals and notes.
+        {context_block}## Latest message (derive the search from THIS):
         '''
-        + prompt
+        + _clip(latest, _QUERY_LATEST_CHARS)
+        + '''
+
+        ## Output (exactly two lines, nothing else)
+        KEYWORDS: <up to 8 distinctive terms — proper nouns, specific entities, named places, key subjects; singular/base forms; same language and script as the text; no stop words or generic verbs>
+        QUERY: <one natural-language sentence describing what should be looked up, with pronouns and vague references resolved using the recent conversation>
+
+        If the latest message needs no lookup (greeting, filler, reaction), reply with exactly: NONE
+        '''
     )
     try:
         result = await lightweight_model_query(query)
-        print(f"🔑 extract_search_keywords input: {prompt[:80]}")
-        print(f"🔑 extract_search_keywords result: {result}")
-
-        if isinstance(result, str) and result.startswith("*Error"):
-            print(f"⚠️ extract_search_keywords: provider error, skipping vector search")
-            return None
-
-        if not isinstance(result, str) or not result.strip():
-            print(f"⚠️ extract_search_keywords: empty result, skipping vector search")
-            return None
-
-        cleaned = result.strip()
-        if cleaned.upper() == "NONE":
-            print(f"🔑 extract_search_keywords: no keywords found, skipping vector search")
-            return None
-
-        # Newlines / markdown markers mean the model wrote prose or a list
-        # instead of a keyword line — that is not usable as a query. Length
-        # alone is NOT a reason to reject (see _MAX_KEYWORD_TERMS above).
-        if '\n' in cleaned or '**' in cleaned or '##' in cleaned:
-            print(f"🔑 extract_search_keywords: result formatted (newline/markdown), likely not keywords — skipping")
-            return None
-
-        terms = cleaned.split()
-        truncated = False
-        if len(terms) > _MAX_KEYWORD_TERMS:
-            terms = terms[:_MAX_KEYWORD_TERMS]
-            truncated = True
-        cleaned = " ".join(terms)
-        if len(cleaned) > _MAX_KEYWORD_CHARS:
-            cut = cleaned[:_MAX_KEYWORD_CHARS]
-            if " " in cut and cleaned[_MAX_KEYWORD_CHARS] != " ":
-                cut = cut.rsplit(" ", 1)[0]   # end on a whole term when possible
-            cleaned = cut
-            truncated = True
-        if truncated:
-            print(f"🔑 extract_search_keywords: result truncated to {len(cleaned.split())} term(s) / {len(cleaned)} chars")
-
-        return cleaned
+        print(f"🔑 extract_search_queries input: {latest[:80]!r} (+{len(recent_turns or [])} context turn(s))")
+        print(f"🔑 extract_search_queries result: {result}")
+        keywords, semantic = parse_search_query_reply(result)
+        if keywords is None and semantic is None:
+            print("⚠️ extract_search_queries: error or unparseable reply — caller will fall back")
+        return keywords, semantic
     except Exception as e:
-        print(f"⚠️ extract_search_keywords failed: {type(e).__name__}: {e}")
-        return None
+        print(f"⚠️ extract_search_queries failed: {type(e).__name__}: {e}")
+        return None, None
 
 
 async def expand_search_terms(prompt):
@@ -387,11 +485,28 @@ async def inject_search_context(full_messages, combined_content, ctx, search_ref
                 return full_messages
 
         if vectors.is_available():
+            vector_query = None      # lexical pass input (keywords)
+            semantic_query = None    # dense pass input (natural language)
             if config.SEARCH_REFERENCES_HIGH_CARDINALITY_ONLY:
-                vector_query = await extract_search_keywords(combined_content)
-                if vector_query is None:
-                    print(f"🔎 vector_search skipped: no high-cardinality keywords extracted")
-                    vector_query = None
+                recent_turns = recent_conversation_for_query(full_messages)
+                keywords, semantic_query = await extract_search_queries(
+                    combined_content, recent_turns)
+                if keywords == "NONE":
+                    print(f"🔎 vector_search skipped: extractor found nothing to look up")
+                    semantic_query = None
+                elif keywords is None and semantic_query is None:
+                    # The extractor call failed or returned junk. Skipping would
+                    # silently disable retrieval; instead search on the latest
+                    # message plus the turn before it (clipped).
+                    fallback = _clip(" ".join(
+                        [*recent_turns[-1:], combined_content]), _QUERY_LATEST_CHARS // 4)
+                    vector_query = semantic_query = fallback
+                    print(f"🔎 vector_search: extractor unusable — falling back to raw "
+                          f"message + previous turn")
+                else:
+                    vector_query = keywords or semantic_query
+                    if not semantic_query:
+                        semantic_query = keywords
             else:
                 vector_query = combined_content
 
@@ -409,7 +524,9 @@ async def inject_search_context(full_messages, combined_content, ctx, search_ref
                 print(f"🔎 vector_search budget: {search_token_budget} tokens "
                       f"({budget_bytes} bytes after cap) — context used "
                       f"{used_tokens:,}/{ctx.current_context_limit:,}")
-                print(f"🔎 vector_search query: {vector_query[:80]}")
+                print(f"🔎 vector_search keywords: {vector_query[:80]}")
+                if semantic_query and semantic_query != vector_query:
+                    print(f"🔎 vector_search semantic query: {semantic_query[:120]}")
                 # Run off the event loop: search_vectors embeds the query
                 # through the ONNX model (lazy-loading ~2.3 GB on first use),
                 # and blocking the loop here freezes heartbeats, typing
@@ -423,6 +540,7 @@ async def inject_search_context(full_messages, combined_content, ctx, search_ref
                     max_distance=config.SEARCH_REFERENCES_DISTANCE_THRESHOLD,
                     keyword_selectivity=config.SEARCH_REFERENCES_KEYWORD_SELECTIVITY,
                     expected_companion=active_companion,
+                    semantic_query=semantic_query,
                 )
                 if search_results:
                     search_block = wrap_search_context(search_results)

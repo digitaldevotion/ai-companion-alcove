@@ -9,6 +9,7 @@ import asyncio
 from datetime import datetime, timedelta, timezone
 import importlib
 import re
+import time
 
 import discord
 
@@ -112,6 +113,32 @@ def build_voice_mode_tag(mode, channel_key=None, db=None):
 # identical in every environment, regardless of what optional packages
 # other software has left in site-packages.
 HTTP_PIN = {"Accept-Encoding": "gzip, deflate"}
+
+
+# ── OpenRouter app attribution ────────────────────────────────────────────
+# Sent on every request that hits openrouter.ai — chat completions, the
+# <websearch> tool, TTS/STT, and credit/key checks alike.
+# https://openrouter.ai/docs/app-attribution
+#   - HTTP-Referer is the app's UNIQUE identifier on OpenRouter; its activity
+#     log keys the "app" column on it. The old discord.com referer made every
+#     request display as "Discord" (that app entry already exists, so title
+#     headers are ignored for it). It must be a URL, so a reserved .local
+#     name stands in for a domain Alcove doesn't have.
+#   - X-OpenRouter-Title sets the display name shown in logs/analytics;
+#     X-Title is the legacy alias, kept for backward compatibility.
+#   - X-OpenRouter-App-Visibility is only honored when the app entry is
+#     FIRST created, so it rides on every request: whichever call happens to
+#     create the entry carries the flag. "hidden" keeps this personal bot out
+#     of OpenRouter's public rankings/marketplace (private analytics are
+#     unaffected).
+OPENROUTER_APP_URL = "https://alcove.local"
+OPENROUTER_APP_TITLE = "Alcove"
+OPENROUTER_ATTRIBUTION = {
+    "HTTP-Referer": OPENROUTER_APP_URL,
+    "X-Title": OPENROUTER_APP_TITLE,
+    "X-OpenRouter-Title": OPENROUTER_APP_TITLE,
+    "X-OpenRouter-App-Visibility": "hidden",
+}
 
 
 # ── File-byte decoding ────────────────────────────────────────────────────
@@ -240,29 +267,135 @@ def strip_leading_bot_mention(content, bot_user_id):
     return content[m.end():].lstrip()
 
 
+_ANY_MENTION_RE = re.compile(r"<(@[!&]?|#)(\d+)>")
+
+
+def resolve_mentions(text, message, client=None):
+    """Replace raw Discord mention tokens in `text` with readable names.
+
+    <@id>/<@!id> -> @DisplayName, <@&id> -> @RoleName, <#id> -> #channel,
+    using the entities Discord attached to `message`. Unknown ids are left
+    untouched. Used for social-mode turns so the model can tell who is who
+    instead of seeing opaque numeric ids.
+    """
+    if not text:
+        return text
+    users = {u.id: u for u in message.mentions}
+    roles = {r.id: r for r in getattr(message, "role_mentions", [])}
+    chans = {c.id: c for c in getattr(message, "channel_mentions", [])}
+    bot_id = getattr(getattr(client, "user", None), "id", None)
+
+    def _sub(m):
+        kind, ident = m.group(1), int(m.group(2))
+        if kind.startswith("@&"):
+            r = roles.get(ident)
+            return f"@{r.name}" if r else m.group(0)
+        if kind == "#":
+            c = chans.get(ident)
+            return f"#{c.name}" if c else m.group(0)
+        u = users.get(ident)
+        if u is not None:
+            return f"@{u.display_name}"
+        if bot_id is not None and ident == bot_id:
+            return f"@{client.user.display_name}"
+        return m.group(0)
+
+    return _ANY_MENTION_RE.sub(_sub, text)
+
+
+def build_context_text(message, client=None):
+    """Plain-text rendering of a message for saving as overheard context.
+
+    Resolves mentions, tags attachments ([image]/[audio]/[video]/[file: name])
+    and summarises embeds, so image-only or embed-only messages (common with
+    bots) are not saved as blank rows. Returns "" when there is nothing
+    meaningful to save.
+    """
+    parts = []
+    text = resolve_mentions((message.content or "").strip(), message, client)
+    if text:
+        parts.append(text)
+    for a in message.attachments:
+        ct = (a.content_type or "").lower()
+        if ct.startswith("image/"):
+            parts.append("[image]")
+        elif ct.startswith("audio/"):
+            parts.append("[audio]")
+        elif ct.startswith("video/"):
+            parts.append("[video]")
+        else:
+            parts.append(f"[file: {a.filename}]")
+    for e in message.embeds:
+        bits = [b for b in (e.title, e.description) if b]
+        if bits:
+            summary = " — ".join(bits)
+            if len(summary) > 300:
+                summary = summary[:297] + "..."
+            parts.append(f"[embed: {summary}]")
+    return " ".join(parts).strip()
+
+
+def format_clock_stamp(dt):
+    """'2:31 PM Thursday December 10, 2026' — the same shape the live-turn
+    prefix and the saved system markers use."""
+    return f"{dt.strftime('%I:%M %p').lstrip('0')} {dt.strftime('%A')} {dt.strftime('%B %d, %Y')}"
+
+
+def db_timestamp_to_bot_local(ts):
+    """Convert a messages.timestamp value (naive host-local ISO, written by
+    save_message) to a datetime in the bot-local clock that local_now() uses,
+    or None when it cannot be parsed.
+
+    "local" mode keeps the host zone (historical DST handled by the OS); a
+    fixed numeric offset converts through UTC, matching local_now().
+    """
+    try:
+        dt = datetime.fromisoformat(ts)
+    except (TypeError, ValueError):
+        return None
+    try:
+        import config as _config
+        offset = getattr(_config, "TIMEZONE_OFFSET", 0)
+    except Exception:
+        offset = 0
+    try:
+        if isinstance(offset, str):
+            return dt.astimezone()
+        return dt.astimezone(timezone.utc) + timedelta(hours=offset)
+    except (OverflowError, OSError, ValueError, TypeError):
+        return dt
+
+
 BYTES_PER_TOKEN = 4
 
 _channel_calibration = {}
 
 
-def update_token_calibration(channel_key, prompt_bytes, actual_tokens, force=False):
+def update_token_calibration(channel_key, prompt_bytes, actual_tokens, force=False, model=None):
     """Blend a bytes-per-token observation into the channel's running average.
 
     force=True REPLACES the average instead of blending (n reset to 1) —
     used by context-overflow self-heal, where the provider has just
     reported the exact token count for the failing payload and the
     running average may be polluted by prior bad samples.
+
+    model: the model that produced the observation. Different models use
+    different tokenizers, so when it differs from the model the running
+    average was built on, the average is restarted from this sample instead
+    of being blended across tokenizers.
     """
     if not channel_key or actual_tokens <= 0:
         return
     observed = prompt_bytes / actual_tokens
-    if force or channel_key not in _channel_calibration:
-        _channel_calibration[channel_key] = (observed, 1)
+    prev = _channel_calibration.get(channel_key)
+    model_changed = bool(prev and model and prev[2] and prev[2] != model)
+    if force or prev is None or model_changed:
+        _channel_calibration[channel_key] = (observed, 1, model)
     else:
-        avg, n = _channel_calibration[channel_key]
+        avg, n, prev_model = prev
         new_n = n + 1
         new_avg = avg + (observed - avg) / new_n
-        _channel_calibration[channel_key] = (new_avg, new_n)
+        _channel_calibration[channel_key] = (new_avg, new_n, model or prev_model)
 
 
 def get_bytes_per_token(channel_key=None):
@@ -330,6 +463,10 @@ def msg_tokens(msg, channel_key=None):
             elif btype == "input_audio":
                 data = b.get("input_audio", {}).get("data", "")
                 total += max(100, len(data) // 1333)
+            elif btype == "video_url":
+                url = b.get("video_url", {}).get("url", "")
+                payload = url.split(",", 1)[1] if "," in url else url
+                total += max(100, len(payload) // 1333)
         return total
     return 0
 
@@ -387,6 +524,77 @@ def strip_truncation_marker(text):
     return text.replace(RESPONSE_TRUNCATED_MARKER, "").rstrip()
 
 
+class PausableTyping:
+    """`async with channel.typing()` that can be switched off and on again.
+
+    Used while a reply is held back for someone else's typing: showing our own
+    "typing…" then would be misleading and would make other bots wait for us.
+    started_at is when the indicator last came on (None while it is off).
+    """
+
+    def __init__(self, channel):
+        self._channel = channel
+        self._cm = None
+        self.started_at = None
+
+    async def __aenter__(self):
+        cm = self._channel.typing()
+        await cm.__aenter__()
+        self._cm = cm
+        self.started_at = time.time()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        await self.pause()
+        return False
+
+    async def pause(self):
+        cm, self._cm = self._cm, None
+        self.started_at = None
+        if cm is not None:
+            try:
+                await cm.__aexit__(None, None, None)
+            except Exception as e:
+                print(f"⚠️ Failed to stop typing indicator: {e}")
+
+    async def resume(self):
+        if self._cm is not None:
+            return
+        try:
+            cm = self._channel.typing()
+            await cm.__aenter__()
+        except Exception as e:
+            print(f"⚠️ Failed to restart typing indicator: {e}")
+            return
+        self._cm = cm
+        self.started_at = time.time()
+
+
+class ReplyRef:
+    """One-shot Discord reply reference shared by every send path of a turn.
+
+    A turn's reply can be posted from several places (text flushed ahead of a
+    directive, tool-round text, the final text). Only the FIRST text message
+    actually posted should be a native Discord reply to the triggering message
+    — that is what makes another bot that only answers direct replies pick it
+    up — and nothing later should reuse it. take() hands the reference out
+    exactly once.
+    """
+
+    def __init__(self, ref):
+        self._ref = ref
+
+    def take(self):
+        ref, self._ref = self._ref, None
+        return ref
+
+
+def reply_kwargs(reply_ref):
+    """{"reference": msg} the first time it is called for a ReplyRef, else {}."""
+    ref = reply_ref.take() if reply_ref is not None else None
+    return {"reference": ref} if ref is not None else {}
+
+
 async def safe_send(channel, content, timeout=30, **kwargs):
     try:
         return await asyncio.wait_for(channel.send(content, **kwargs), timeout=timeout)
@@ -395,6 +603,14 @@ async def safe_send(channel, content, timeout=30, **kwargs):
               f"at {datetime.now():%H:%M:%S} -- gateway may be disconnected")
         return None
     except discord.HTTPException as e:
+        if kwargs.get("reference") is not None and getattr(e, "status", None) == 400:
+            # Most likely the message being replied to was deleted. Post the
+            # text anyway, as a plain message, rather than losing the reply.
+            retry = {k: v for k, v in kwargs.items() if k != "reference"}
+            try:
+                return await asyncio.wait_for(channel.send(content, **retry), timeout=timeout)
+            except (asyncio.TimeoutError, discord.HTTPException):
+                pass
         # Rate limits (429), "cannot send an empty message" (400), size
         # rejections, Discord 5xx, etc. Returning None (like the timeout
         # path) keeps the caller alive instead of raising through it and
@@ -453,7 +669,7 @@ def format_tool_results(tool_results, token_budget, channel_key=None):
     persisted to the database. Returns (tool_user_text, attached_image_urls).
 
     Results are grouped by type in a fixed order (runcmd, readfile, readweb,
-    websearch, readimage, readskill, video, image, haptic, toolchain, directive_error) so output is stable regardless of the
+    websearch, readimage, readskill, video, image, haptic, alcovecommand, toolchain, directive_error) so output is stable regardless of the
     order the directives appeared in the response. readimage successes contribute
     image URLs to attached_image_urls for data-URI embedding by the caller.
     """
@@ -470,7 +686,7 @@ def format_tool_results(tool_results, token_budget, channel_key=None):
     def _cap(text, cap):
         return text if len(text) <= cap else text[:cap] + "... (truncated)"
 
-    for rtype in ("runcmd", "readfile", "readweb", "websearch", "readimage", "readskill", "video", "image", "haptic", "toolchain", "directive_error"):
+    for rtype in ("runcmd", "readfile", "readweb", "websearch", "readimage", "readskill", "video", "image", "haptic", "alcovecommand", "toolchain", "directive_error"):
         for r in tool_results:
             if r.get("type") != rtype:
                 continue
@@ -526,6 +742,16 @@ def format_tool_results(tool_results, token_budget, channel_key=None):
                 # Unparseable directive opening tag: nothing ran. The output
                 # carries the received tag and the corrected-syntax hint.
                 result_lines.append(f"⚠️ <{r.get('tag', '?')}> directive could not be parsed\n[FAILED]\n{r['output']}")
+            elif rtype == "alcovecommand":
+                if r["success"]:
+                    result_lines.append(
+                        f"📓 {r['command']}\n[SUCCESS]\n"
+                        f"(Command accepted. Carry out the instructions below now, in your next reply, "
+                        f"using the tool call they name. Do not call this command again for this request.)\n\n"
+                        f"{r['output']}"
+                    )
+                else:
+                    result_lines.append(f"📓 {r['command']}\n[FAILED]\n{r['output']}")
             elif rtype == "haptic":
                 # Haptic outputs are small by design (status lines or the
                 # device roster) — no cap needed.

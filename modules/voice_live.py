@@ -247,20 +247,38 @@ class LiveVoiceSession:
 
     async def stop(self):
         # Idempotent: safe to call multiple times. Stops the recording sink,
-        # cancels the idle watchdog, and disconnects.
+        # cancels and reaps both watchdogs, and disconnects.
         if self._stopped:
             return
         self._stopped = True
-        try:
-            if self._idle_check_task is not None:
-                self._idle_check_task.cancel()
-        except Exception:
-            pass
-        try:
-            if self._silence_watchdog is not None:
-                self._silence_watchdog.cancel()
-        except Exception:
-            pass
+        # Null the watchdog slots BEFORE any teardown, and never cancel the
+        # CALLING task: stop() also runs from inside a watchdog (idle
+        # auto-disconnect at voice_live ~333, unexpected-disconnect ~315),
+        # and cancelling the current task would land the CancelledError
+        # inside THIS teardown — at the disconnect await below — where
+        # `except Exception` cannot catch it (CancelledError is a
+        # BaseException), aborting the disconnect mid-flight. With the slots
+        # nulled first, a watchdog-driven stop() cancels only its sibling;
+        # the calling watchdog's own loop then exits naturally via
+        # is_active() → False. voice.py's inactivity watchdog uses the same
+        # null-before-teardown guard (voice.py ~650).
+        _current = asyncio.current_task()
+        _watchdogs = [t for t in (self._idle_check_task, self._silence_watchdog)
+                      if t is not None and t is not _current]
+        self._idle_check_task = None
+        self._silence_watchdog = None
+        for _task in _watchdogs:
+            _task.cancel()
+        if _watchdogs:
+            # Reap the cancelled watchdogs (bounded) so nothing is left
+            # pending on the loop. asyncio.wait does not re-raise the
+            # reaped task's CancelledError into this coroutine, and both
+            # watchdogs catch their own CancelledError and return promptly,
+            # so the 5s bound is only a hang backstop.
+            try:
+                await asyncio.wait(_watchdogs, timeout=5)
+            except Exception:
+                pass
         try:
             if self.voice_client is not None and self.voice_client.is_connected():
                 try:

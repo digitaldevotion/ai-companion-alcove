@@ -773,15 +773,19 @@ def check_for_update(force=False):
 
 
 def main():
-    # Clear the screen so the logo starts on a fresh terminal — but only
-    # when actually attached to one. The background --launch phase (nohup /
-    # Start-Process) writes to a log file and must not inject clear-screen
-    # escape sequences into it.
-    if sys.stdout is not None and sys.stdout.isatty():
-        os.system("cls" if os.name == "nt" else "clear")
-    print(LOGO)
+    if LAUNCH_ONLY:
+        # The foreground --check-updates phase already showed the full logo;
+        # the background phase's log is tailed into that same terminal, so
+        # only leave a version stamp here.
+        print(f"Alcove v{_format_version(VERSION)}")
+    else:
+        # Clear the screen so the logo starts on a fresh terminal — but only
+        # when actually attached to one.
+        if sys.stdout is not None and sys.stdout.isatty():
+            os.system("cls" if os.name == "nt" else "clear")
+        print(LOGO)
 
-    time.sleep(1.5)
+        time.sleep(1.5)
 
     if not LAUNCH_ONLY:
         # Interactive version check. start.command/START.BAT run this phase

@@ -141,9 +141,20 @@ class BgeM3OnnxEmbeddingFunction:
         self._np = None
         self._input_names = None
         self._output_name = None
+        self._load_lock = threading.Lock()
+
+    def is_loaded(self):
+        """True once the ONNX session is in memory (no load is triggered)."""
+        return self._session is not None
 
     def _ensure_loaded(self):
-        """Lazy-load the ONNX session and tokenizer on first use."""
+        """Lazy-load the ONNX session and tokenizer on first use (thread-safe)."""
+        if self._session is not None:
+            return
+        with self._load_lock:
+            self._load_model()
+
+    def _load_model(self):
         if self._session is not None:
             return
 
@@ -327,6 +338,26 @@ class BgeM3OnnxEmbeddingFunction:
 
 _COLLECTION_NAME = "search_references"
 _CHUNK_OVERLAP = _RECIPE_OVERLAP    # overlap chars between consecutive chunks (recipe field)
+
+# A sync that needs to embed at most this many chunks runs in-process when the
+# model is already loaded here (avoids spawning a second ~2.5-3GB model copy in
+# a subprocess). Larger syncs / cold builds / recipe wipes still use the subprocess.
+_IN_PROCESS_SYNC_MAX_CHUNKS = 16
+
+# One embedding function (and therefore one ONNX session) per process. Creating
+# a new instance every time a collection is reopened threw away the loaded model
+# and forced a reload on the next search.
+_shared_ef = None
+_shared_ef_lock = threading.Lock()
+
+
+def _get_embedding_function():
+    """Return the process-wide BgeM3OnnxEmbeddingFunction (created on first use)."""
+    global _shared_ef
+    with _shared_ef_lock:
+        if _shared_ef is None:
+            _shared_ef = BgeM3OnnxEmbeddingFunction()
+        return _shared_ef
 
 _client = None
 _collection = None
@@ -524,10 +555,46 @@ def _invalidate_keyword_cache():
         _keyword_cache = None
 
 
+def _close_quietly(client):
+    """Close a chroma client, ignoring (but logging) failures.
+
+    chromadb pins one System per persist-directory in a CLASS-level dict
+    (SharedSystemClient._identifier_to_system) for every open
+    PersistentClient — the System holds the resident HNSW index and the
+    sqlite handle — and nothing releases it except an explicit close()
+    (there is no __del__; a dropped client leaks its refcount forever).
+    Every client this module opens must therefore be closed, or its
+    companion's index stays resident in RAM for the process lifetime.
+    close() is idempotent, and when several clients share a System it only
+    decrements the refcount — the System stops when the LAST client
+    closes. See the RECYCLE note in init_vector_store for why a stopped
+    System must also be reopened fresh after subprocess writes.
+    """
+    if client is None:
+        return
+    try:
+        client.close()
+    except Exception as e:
+        print(f"⚠️ vectors: closing chroma client failed "
+              f"(its System may stay resident in RAM): {e}")
+
+
 def _activate_store(client, collection, chunk_size, companion_name):
-    """Atomically make (client, collection) the active store for queries."""
+    """Atomically make (client, collection) the active store for queries.
+
+    Also closes the OUTGOING active client (under the lock), so at most one
+    chroma System — the active companion's — stays resident per process:
+    when the companion changed, closing drops the old path's refcount to
+    zero and frees its index + sqlite handle; when this is a refresh of the
+    SAME companion, the incoming client already holds a refcount on the
+    same System, so the close is a pure decrement and the System survives.
+    A search in flight is safe: search_vectors holds _store_lock for the
+    whole query, so the old client can never be closed underneath one.
+    """
     global _client, _collection, _chunk_size, _active_companion_name, _keyword_cache
     with _store_lock:
+        if _client is not None and _client is not client:
+            _close_quietly(_client)
         _client = client
         _collection = collection
         _chunk_size = chunk_size
@@ -536,9 +603,15 @@ def _activate_store(client, collection, chunk_size, companion_name):
 
 
 def _deactivate_store():
-    """Atomically clear the active store (init failure path)."""
+    """Atomically clear the active store (init failure path).
+
+    Closes the active client too, so a failed init also releases that
+    companion's resident index/handle — search is down until the next
+    successful init either way (see init_vector_store's except path).
+    """
     global _client, _collection, _active_companion_name, _keyword_cache
     with _store_lock:
+        _close_quietly(_client)
         _client = None
         _collection = None
         _active_companion_name = None
@@ -606,21 +679,79 @@ def _open_collection_for_queries(companion_name, chunk_size):
     wipes and rebuilds it).
     """
     data_dir, _ = _get_paths(companion_name)
-    _ef = BgeM3OnnxEmbeddingFunction()
+    _ef = _get_embedding_function()
     client = chromadb.PersistentClient(path=str(data_dir))
-    collection = client.get_or_create_collection(
-        name=_COLLECTION_NAME,
-        embedding_function=_ef,
-        metadata=_collection_metadata(chunk_size),
-    )
-    stored_hash = (collection.metadata or {}).get("index_recipe_hash")
-    expected_hash = _recipe_hash(_recipe(chunk_size))
-    if stored_hash != expected_hash:
-        raise RuntimeError(
-            f"collection recipe mismatch (stored={stored_hash}, "
-            f"expected={expected_hash}) — needs rebuild"
+    try:
+        collection = client.get_or_create_collection(
+            name=_COLLECTION_NAME,
+            embedding_function=_ef,
+            metadata=_collection_metadata(chunk_size),
         )
-    return client, collection
+        stored_hash = (collection.metadata or {}).get("index_recipe_hash")
+        expected_hash = _recipe_hash(_recipe(chunk_size))
+        if stored_hash != expected_hash:
+            raise RuntimeError(
+                f"collection recipe mismatch (stored={stored_hash}, "
+                f"expected={expected_hash}) — needs rebuild"
+            )
+        return client, collection
+    except BaseException:
+        # Close on every non-return exit: this raise is exactly the
+        # recipe-mismatch path that falls back to a subprocess wipe +
+        # rebuild, and a leaked client here would pin the OLD System
+        # (and its stale in-memory index) for the process lifetime —
+        # the post-rebuild reopen would then reuse the stale state.
+        _close_quietly(client)
+        raise
+
+
+def _estimate_chunks_to_embed(reference_files, chunk_size, companion_name):
+    """Read-only: how many chunks a sync would embed, or None when unsure.
+
+    None means "use the subprocess": the store needs a recipe wipe / rebuild,
+    the manifest is stale, or anything failed while checking. Mirrors the
+    per-chunk checksum diff in _init_vector_store_inner (missing or changed
+    chunk => embed); it does not modify the collection.
+    """
+    try:
+        data_dir, _ = _get_paths(companion_name)
+        current_hash = _recipe_hash(_recipe(chunk_size))
+        manifest, stored_recipe = _load_manifest(companion_name)
+        if stored_recipe != current_hash:
+            return None
+        client = chromadb.PersistentClient(path=str(data_dir))
+        # This client must be closed on EVERY exit (see _close_quietly):
+        # for the active companion it shares the active store's System (so
+        # close is a pure refcount decrement), but for a NON-active one it
+        # is the only thing keeping that path's System resident.
+        try:
+            collection = client.get_collection(
+                name=_COLLECTION_NAME, embedding_function=_get_embedding_function())
+            if (collection.metadata or {}).get("index_recipe_hash") != current_hash:
+                return None
+            if manifest and collection.count() == 0:
+                return None
+
+            total = 0
+            for fp in sorted({str(p) for p in reference_files}):
+                sig = _file_signature(fp)
+                if sig is None or manifest.get(fp) == sig:
+                    continue
+                status, text, _codec = _read_file(fp)
+                if status != _READ_OK:
+                    continue
+                chunks = _chunk_text(text, chunk_size=chunk_size) if text.strip() else []
+                existing = collection.get(where={"source_file": fp}, include=["metadatas"])
+                stored = {m.get("chunk_index"): m.get("chunk_checksum")
+                          for m in existing["metadatas"]}
+                for i, c in enumerate(chunks):
+                    if stored.get(i) != hashlib.md5(c.encode("utf-8")).hexdigest():
+                        total += 1
+            return total
+        finally:
+            _close_quietly(client)
+    except Exception:
+        return None
 
 
 def init_vector_store(reference_files, chunk_size=None, companion_name="default",
@@ -660,7 +791,16 @@ def init_vector_store(reference_files, chunk_size=None, companion_name="default"
     process opens the ChromaDB collection for queries (lightweight — SQLite
     open + metadata read, no ONNX model load; the model loads lazily on the
     first search query). The new (client, collection) pair is published with
-    _activate_store(), which takes _store_lock only for the instant of the swap.
+    _activate_store(), which takes _store_lock only for the instant of the
+    swap.
+
+    After a SUBPROCESS sync of the ACTIVE companion, the resident chroma
+    System is recycled (dropped + reopened) before publication: the
+    subprocess wrote from outside this process, so the resident System's
+    in-memory index is stale and would silently miss the new chunks. See
+    the RECYCLE note at the recycle site. _activate_store also closes the
+    outgoing active client, so at most one companion's System stays
+    resident per process.
     """
     from . import state
     if chunk_size is None:
@@ -701,7 +841,55 @@ def init_vector_store(reference_files, chunk_size=None, companion_name="default"
                           f"'{companion_name}' ({_fast_err}) — falling back "
                           f"to subprocess sync")
             if _opened is None:
-                _run_init_in_subprocess(_ref_list, chunk_size, companion_name)
+                # Small syncs (e.g. one appended journal entry => 1-2 chunks)
+                # run in-process when this process already holds the model, so
+                # no second model copy is loaded in a subprocess. A sync that
+                # embeds nothing never touches the model, so it also stays
+                # in-process. Everything else (cold build, recipe wipe, large
+                # change, model not loaded here) uses the subprocess.
+                _ef_shared = _get_embedding_function()
+                _n_embed = _estimate_chunks_to_embed(_ref_list, chunk_size, companion_name)
+                _in_process = (
+                    _n_embed is not None
+                    and _n_embed <= _IN_PROCESS_SYNC_MAX_CHUNKS
+                    and (_n_embed == 0 or _ef_shared.is_loaded())
+                )
+                _used_subprocess = False
+                if _in_process:
+                    print(f"🔎 vectors: in-process sync for companion "
+                          f"'{companion_name}' ({_n_embed} chunk(s) to embed, "
+                          f"model {'already loaded' if _ef_shared.is_loaded() else 'not needed'})")
+                    try:
+                        _init_vector_store_inner(_ref_list, chunk_size, companion_name,
+                                                 ef=_ef_shared)
+                    except Exception as _inproc_err:
+                        print(f"🔎 vectors: in-process sync failed ({_inproc_err}) — "
+                              f"falling back to subprocess sync")
+                        _run_init_in_subprocess(_ref_list, chunk_size, companion_name)
+                        _used_subprocess = True
+                else:
+                    _run_init_in_subprocess(_ref_list, chunk_size, companion_name)
+                    _used_subprocess = True
+                if _used_subprocess and _active_companion_name == companion_name:
+                    # RECYCLE after a subprocess sync: the subprocess wrote
+                    # the store from OUTSIDE this process, so the System
+                    # resident for this path (the active store, when this
+                    # is a refresh of the active companion) holds a STALE
+                    # in-memory HNSW index that would never see the new
+                    # chunks — searches would silently miss them until
+                    # restart. Dropping the active store closes the last
+                    # client on that path, which stops the System, so the
+                    # reopen below loads a fresh index from disk. Reads of
+                    # the module globals happen under _store_lock, so
+                    # nothing can observe the (brief) absence but a
+                    # skipped search. (In-process syncs need no recycle:
+                    # they mutate the SAME System the active store uses.)
+                    # _active_companion_name is read without _store_lock,
+                    # but only init_vector_store (holding _vector_init_lock,
+                    # which we hold) ever changes it.
+                    print(f"🔎 vectors: recycling resident chroma System for "
+                          f"'{companion_name}' after subprocess sync")
+                    _deactivate_store()
                 _opened = _open_collection_for_queries(companion_name, chunk_size)
             _activate_store(_opened[0], _opened[1], chunk_size, companion_name)
         except Exception as e:
@@ -797,18 +985,40 @@ def _open_or_reset_collection(client, ef, companion_name, chunk_size):
     return collection, wiped
 
 
-def _init_vector_store_inner(reference_files, chunk_size, companion_name):
+def _init_vector_store_inner(reference_files, chunk_size, companion_name, ef=None):
     """Internal implementation of init_vector_store. Errors are caught by the caller.
 
-    Runs inside the init subprocess (see _run_init_in_subprocess), so it uses
-    local variables rather than the module-level query store.
+    Normally runs inside the init subprocess (see _run_init_in_subprocess); for
+    small syncs init_vector_store calls it in-process with the shared, already
+    loaded embedding function (ef). Either way it uses local variables rather
+    than the module-level query store.
+
+    Opens its own PersistentClient and closes it on EVERY exit path (see
+    _close_quietly): this also runs IN-PROCESS, where an unclosed client
+    would pin the companion's System — index + sqlite handle — for the
+    process lifetime. The body lives in
+    _init_vector_store_inner_with_client so the close is a wrapper concern.
     """
     data_dir, _ = _get_paths(companion_name)
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    _ef = BgeM3OnnxEmbeddingFunction()
+    _ef = ef if ef is not None else _get_embedding_function()
     _client_local = chromadb.PersistentClient(path=str(data_dir))
+    try:
+        _init_vector_store_inner_with_client(
+            _client_local, _ef, reference_files, chunk_size, companion_name)
+    finally:
+        _close_quietly(_client_local)
 
+
+def _init_vector_store_inner_with_client(_client_local, _ef, reference_files,
+                                         chunk_size, companion_name):
+    """_init_vector_store_inner's body, on a caller-owned client.
+
+    The caller opens the PersistentClient and closes it in a finally;
+    everything below uses the passed-in client (never the module-level
+    query store) and must not stash it anywhere that outlives this call.
+    """
     manifest, stored_recipe = _load_manifest(companion_name)
 
     # Recipe check (see INDEX RECIPE block at top of file): wipes the
@@ -1129,7 +1339,7 @@ def _keyword_term_matcher(word):
 
 
 def search_vectors(query, max_results=5, max_chars=0, maximize_context=False, max_distance=0.8, keyword_selectivity=0.10,
-                   expected_companion=None):
+                   expected_companion=None, semantic_query=None):
     """Hybrid search: keyword pass (selective term matches) + vector pass
     (semantic neighbors). Returns (result_text, chunk_count, raw_chunks,
     raw_chars, collection_total, relevant_count), or ("", 0, 0, 0, 0, 0).
@@ -1152,6 +1362,12 @@ def search_vectors(query, max_results=5, max_chars=0, maximize_context=False, ma
     vector-only matches, deduplicated by (source_file, chunk_index).
     max_results=0 means determine automatically. max_chars=0 means unlimited.
 
+    semantic_query: optional natural-language query for the VECTOR pass only.
+    Dense embeddings match descriptive text far better than a bag of keywords,
+    so callers that have both pass the keywords as `query` (lexical pass) and
+    a one-sentence description as `semantic_query`. When None the vector pass
+    embeds `query`, as before.
+
     expected_companion: when given, the search only runs if that companion's
     store is the active one. The whole search runs under _store_lock, so a
     concurrent companion switch (which swaps the store under the same lock)
@@ -1170,13 +1386,15 @@ def search_vectors(query, max_results=5, max_chars=0, maximize_context=False, ma
             return _search_vectors_inner(
                 query, max_results, max_chars, maximize_context,
                 max_distance, keyword_selectivity,
+                semantic_query=semantic_query,
             )
     except Exception as e:
         print(f"⚠️ vector search failed (non-fatal): {e}")
         return "", 0, 0, 0, 0, 0
 
 
-def _search_vectors_inner(query, max_results, max_chars, maximize_context, max_distance, keyword_selectivity):
+def _search_vectors_inner(query, max_results, max_chars, maximize_context, max_distance, keyword_selectivity,
+                          semantic_query=None):
     """Internal implementation of search_vectors. Errors are caught by the caller."""
     collection_total = _collection.count()
 
@@ -1287,7 +1505,7 @@ def _search_vectors_inner(query, max_results, max_chars, maximize_context, max_d
             max_results = max(15, collection_total * 15 // 100)
 
     results = _collection.query(
-        query_texts=[query],
+        query_texts=[semantic_query or query],
         n_results=min(max_results, collection_total),
         include=["documents", "metadatas", "distances"],
     )
@@ -1465,4 +1683,16 @@ def is_available():
     if state.SEARCH_INITIALIZING:
         return False
     coll = _collection  # snapshot: _activate_store may swap the global at any time
-    return coll is not None and coll.count() > 0
+    try:
+        return coll is not None and coll.count() > 0
+    except Exception:
+        # The snapshot can lose a race with a companion switch:
+        # _activate_store/_deactivate_store close the outgoing client
+        # under _store_lock, and closing stops its System, after which
+        # any use of the old collection object raises. A store that
+        # closed mid-check is simply not available — report False and
+        # let the next message re-init (search.py's companion-mismatch
+        # path). Deliberately NOT taking _store_lock here: this runs on
+        # the event loop (search.inject_search_context), and a search
+        # thread holds that lock for the whole query.
+        return False
